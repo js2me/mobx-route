@@ -442,7 +442,8 @@ Call this when route instance is no longer needed.
 The second argument of `createRoute(...)` — fine-tunes matching, lifecycle, and URL building per route. Common knobs:
 
 ### `abortSignal`   
-`AbortSignal` that destroys the route when fired.
+`AbortSignal` that destroys the route when aborted without navigating.
+Calling `destroy()` manually also removes the abort listener.
 
 ### `meta`  
 Arbitrary metadata attached to the route. Also passed to `params()` as its second argument.

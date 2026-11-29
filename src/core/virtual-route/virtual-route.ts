@@ -31,6 +31,7 @@ export class VirtualRoute<
 {
   private isDestroyed?: boolean;
   private disposer?: VoidFunction;
+  private unsubscribeAbort?: VoidFunction;
 
   query: IQueryParams;
   params: TParams | null;
@@ -59,68 +60,83 @@ export class VirtualRoute<
   isOuterOpened: boolean | undefined;
 
   constructor(protected config: VirtualRouteConfiguration<TParams> = {}) {
+    const signal = config.abortSignal;
     this.query = config.queryParams ?? routeConfig.get().queryParams;
-    this.params = callFunction(config.initialParams, this) ?? null;
+    this.params = signal?.aborted
+      ? null
+      : (callFunction(config.initialParams, this) ?? null);
     this.openChecker = config.checkOpened;
     this.skipAutoOpenClose = false;
-    this.isOuterOpened = this.openChecker?.(this);
+    this.isOuterOpened = signal?.aborted ? undefined : this.openChecker?.(this);
     this.status = this.isOuterOpened ? 'opened' : 'unknown';
 
     applyObservable(this, annotations);
 
-    if (this.config.abortSignal?.aborted) {
-      this.isDestroyed = true;
-    } else {
-      this.disposer = reaction(
-        () => this.openChecker?.(this),
-        action((isOuterOpened) => {
-          this.isOuterOpened = isOuterOpened;
-
-          if (
-            this.skipAutoOpenClose ||
-            this.status === 'closing' ||
-            this.status === 'opening'
-          ) {
-            return;
-          }
-
-          if (this.isOuterOpened) {
-            if (this.status === 'opened') {
-              return;
-            }
-            void this.confirmOpening({
-              params: this.params ?? null,
-              ...this.config.getAutoOpenParams?.(this),
-            });
-          } else {
-            if (this.status === 'closed' || this.status === 'unknown') {
-              return;
-            }
-            void this.confirmClosing();
-          }
-        }),
-        { signal: this.config.abortSignal, fireImmediately: true },
-      );
-      this.updateDisposer = reaction(
-        () => {
-          if (this.status !== 'opened') return undefined;
-          return this.query.data;
-        },
-        (value, prevValue) => {
-          if (prevValue === undefined) return;
-          if (value === undefined) return;
-          this.config.afterUpdate?.(this.params, this);
-        },
-        {
-          fireImmediately: false,
-          signal: this.config.abortSignal,
-          equals: annotation.comparer.structural,
-        },
-      );
+    if (signal?.aborted || this.isDestroyed) {
+      this.#dispose();
+      return;
     }
 
+    this.disposer = reaction(
+      () => this.openChecker?.(this),
+      action((isOuterOpened) => {
+        this.isOuterOpened = isOuterOpened;
+
+        if (
+          this.skipAutoOpenClose ||
+          this.status === 'closing' ||
+          this.status === 'opening'
+        ) {
+          return;
+        }
+
+        if (this.isOuterOpened) {
+          if (this.status === 'opened') {
+            return;
+          }
+          void this.confirmOpening({
+            params: this.params ?? null,
+            ...this.config.getAutoOpenParams?.(this),
+          });
+        } else {
+          if (this.status === 'closed' || this.status === 'unknown') {
+            return;
+          }
+          void this.confirmClosing();
+        }
+      }),
+      { fireImmediately: true },
+    );
+    this.updateDisposer = reaction(
+      () => {
+        if (this.status !== 'opened') return undefined;
+        return this.query.data;
+      },
+      (value, prevValue) => {
+        if (prevValue === undefined) return;
+        if (value === undefined) return;
+        this.config.afterUpdate?.(this.params, this);
+      },
+      {
+        fireImmediately: false,
+        equals: annotation.comparer.structural,
+      },
+    );
+    if (signal?.aborted || this.isDestroyed) {
+      this.#dispose();
+      return;
+    }
     if (this.status === 'opened') {
       this.config.afterOpen?.(this.params, this);
+    }
+
+    if (signal?.aborted || this.isDestroyed) {
+      this.#dispose();
+    } else if (signal) {
+      const onAbort = () => this.destroy();
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.unsubscribeAbort = () =>
+        signal.removeEventListener('abort', onAbort);
     }
   }
 
@@ -170,6 +186,8 @@ export class VirtualRoute<
       : [params: TParams, extraParams?: VirtualOpenExtraParams<TQueryParams>]
   ): Promise<void>;
   async open(...args: any[]) {
+    if (this.isDestroyed) return;
+
     const params = (args[0] ?? null) as unknown as TParams;
     const extra: Maybe<VirtualOpenExtraParams> = args[1];
 
@@ -198,12 +216,16 @@ export class VirtualRoute<
   }
 
   private async confirmOpening(trx: VirtualRouteTrx) {
+    if (this.isDestroyed || this.config.abortSignal?.aborted) return;
+
     runInAction(() => {
       this.trx = undefined;
       this.status = 'opening';
     });
 
-    if ((await this.config.beforeOpen?.(trx.params, this)) === false) {
+    const canOpen = await this.config.beforeOpen?.(trx.params, this);
+    if (this.isDestroyed) return;
+    if (canOpen === false) {
       runInAction(() => {
         this.status = 'open-rejected';
         this.trx = undefined;
@@ -211,7 +233,9 @@ export class VirtualRoute<
       return;
     }
 
-    if ((await this.config.open?.(trx.params, this)) === false) {
+    const opened = await this.config.open?.(trx.params, this);
+    if (this.isDestroyed) return;
+    if (opened === false) {
       runInAction(() => {
         this.status = 'open-rejected';
         this.trx = undefined;
@@ -223,6 +247,7 @@ export class VirtualRoute<
       if (trx.extra?.query) {
         this.query.update(trx.extra.query, trx.extra.replace);
       }
+      if (this.isDestroyed) return;
 
       this.trx = undefined;
       this.params = trx.params;
@@ -240,6 +265,7 @@ export class VirtualRoute<
   }
 
   private async confirmClosing() {
+    if (this.isDestroyed) return;
     if (this.status === 'closed') {
       return true;
     }
@@ -250,14 +276,18 @@ export class VirtualRoute<
       this.status = 'closing';
     });
 
-    if ((await this.config.beforeClose?.()) === false) {
+    const canClose = await this.config.beforeClose?.();
+    if (this.config.abortSignal?.aborted) return;
+    if (canClose === false) {
       runInAction(() => {
         this.status = lastStatus;
       });
       return;
     }
 
-    if (this.config.close?.(this) === false) {
+    const closed = this.config.close?.(this);
+    if (this.config.abortSignal?.aborted) return;
+    if (closed === false) {
       runInAction(() => {
         this.status = lastStatus;
       });
@@ -275,10 +305,21 @@ export class VirtualRoute<
   }
 
   destroy() {
+    this.#dispose();
+  }
+
+  #dispose() {
     this.isDestroyed = true;
-    this.status = 'unknown';
+    this.unsubscribeAbort?.();
+    this.unsubscribeAbort = undefined;
     this.disposer?.();
+    this.disposer = undefined;
     this.updateDisposer?.();
+    this.updateDisposer = undefined;
+    runInAction(() => {
+      this.status = 'unknown';
+      this.trx = undefined;
+    });
   }
 }
 

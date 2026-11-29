@@ -608,6 +608,142 @@ describe('VirtualRoute', () => {
     expect(route.isClosing).toBe(false);
   });
 
+  it('уничтожает открытый маршрут при отмене сигнала без изменения URL', async () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn();
+    const close = vi.fn(() => history.replace('/other', null));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      afterOpen,
+      close,
+      afterClose,
+    });
+    await route.open();
+    const onOpenedChange = vi.fn();
+    const unwatch = when(() => !route.isOpened, onOpenedChange);
+
+    try {
+      controller.abort();
+
+      expect(route.isOpened).toBe(false);
+      expect(onOpenedChange).toHaveBeenCalledOnce();
+      await route.open(undefined, { query: { modal: 'help' } });
+      await route.close();
+      expect(history.locationUrl).toBe('/');
+      expect(afterOpen).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+      expect(afterClose).not.toHaveBeenCalled();
+    } finally {
+      unwatch();
+    }
+  });
+
+  it('снимает обработчик abort при ручном уничтожении виртуального маршрута', () => {
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, 'addEventListener');
+    const remove = vi.spyOn(controller.signal, 'removeEventListener');
+    const route = createVirtualRoute({ abortSignal: controller.signal });
+    const destroy = vi.spyOn(route, 'destroy');
+
+    route.destroy();
+
+    const listeners = add.mock.calls
+      .filter(([type]) => type === 'abort')
+      .map(([, listener]) => listener);
+    expect(listeners.length).toBeGreaterThan(0);
+    for (const listener of listeners) {
+      expect(remove).toHaveBeenCalledWith('abort', listener);
+    }
+    controller.abort();
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('не запускает хуки, если сигнал отменён до создания маршрута', async () => {
+    const initialParams = vi.fn(() => null);
+    const checkOpened = vi.fn(() => true);
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute<{}>({
+      abortSignal: AbortSignal.abort(),
+      initialParams,
+      checkOpened,
+      afterOpen,
+    });
+
+    await route.open();
+    expect(route.isOpened).toBe(false);
+    expect(initialParams).not.toHaveBeenCalled();
+    expect(checkOpened).not.toHaveBeenCalled();
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('уничтожает маршрут, если сигнал отменили в afterOpen конструктора', () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn(() => controller.abort());
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      checkOpened: () => true,
+      afterOpen,
+    });
+
+    expect(afterOpen).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+  });
+
+  it('не меняет URL, если сигнал отменили во время открытия', async () => {
+    const controller = new AbortController();
+    const open = vi.fn(() => controller.abort());
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      open,
+      afterOpen,
+    });
+
+    await route.open(undefined, { query: { modal: 'help' } });
+
+    expect(history.locationUrl).toBe('/');
+    expect(route.isOpened).toBe(false);
+    expect(route.isOpening).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('завершает начатое закрытие при ручном уничтожении маршрута', async () => {
+    const close = vi.fn();
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({ close, afterClose });
+    await route.open();
+
+    const closing = route.close();
+    route.destroy();
+
+    await expect(closing).resolves.toBe(true);
+    expect(close).toHaveBeenCalledOnce();
+    expect(afterClose).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+  });
+
+  it('прерывает закрытие, если сигнал отменили в beforeClose', async () => {
+    const controller = new AbortController();
+    const close = vi.fn(() => history.replace('/other', null));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      beforeClose: () => controller.abort(),
+      close,
+      afterClose,
+    });
+    await route.open();
+
+    await route.close();
+
+    expect(history.locationUrl).toBe('/');
+    expect(route.isOpened).toBe(false);
+    expect(route.isClosing).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    expect(afterClose).not.toHaveBeenCalled();
+  });
+
   it('should handle concurrent open operations correctly', async () => {
     const route = new VirtualRoute<{}>();
 

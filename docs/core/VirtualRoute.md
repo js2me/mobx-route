@@ -173,7 +173,10 @@ console.log(route.isOuterOpened);
 Interface: `VirtualRouteConfiguration<TParams>`.
 
 ### `abortSignal`
-Abort signal for route lifecycle cleanup.
+Aborting the signal destroys the route and stops its reactions. It does not run
+the `close()` lifecycle hooks or change the URL. If you need those hooks, call
+and await `close()` before aborting. Calling `destroy()` manually removes the
+abort listener.
 
 ```ts
 const controller = new AbortController();

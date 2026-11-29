@@ -1195,6 +1195,61 @@ describe('route', () => {
     expect(route.isOpened).toBe(false);
   });
 
+  it('снимает обработчик abort при ручном уничтожении маршрута', () => {
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, 'addEventListener');
+    const remove = vi.spyOn(controller.signal, 'removeEventListener');
+    const route = createRoute('/test', { abortSignal: controller.signal });
+    const destroy = vi.spyOn(route, 'destroy');
+
+    route.destroy();
+
+    const listeners = add.mock.calls
+      .filter(([type]) => type === 'abort')
+      .map(([, listener]) => listener);
+    expect(listeners.length).toBeGreaterThan(0);
+    for (const listener of listeners) {
+      expect(remove).toHaveBeenCalledWith('abort', listener);
+    }
+    controller.abort();
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('уничтожает маршрут, если сигнал отменили при первом открытии', async () => {
+    history.replace('/test', null);
+    const controller = new AbortController();
+    const afterOpen = vi.fn(() => controller.abort());
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      afterOpen,
+    });
+
+    expect(afterOpen).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+    history.push('/other');
+    await route.open();
+    expect(history.location.pathname).toBe('/other');
+    expect(afterOpen).toHaveBeenCalledOnce();
+  });
+
+  it('снимает признак открытого маршрута при отмене сигнала без навигации', async () => {
+    const controller = new AbortController();
+    const route = createRoute('/test', { abortSignal: controller.signal });
+    await route.open();
+    const onClose = vi.fn();
+    const unwatch = when(() => !route.isOpened, onClose);
+
+    try {
+      controller.abort();
+
+      expect(route.isOpened).toBe(false);
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(history.location.pathname).toBe('/test');
+    } finally {
+      unwatch();
+    }
+  });
+
   it('should return false for isOpened after destroy', async () => {
     const route = new Route('/destroy-check');
 

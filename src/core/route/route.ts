@@ -60,6 +60,7 @@ export class Route<
 > {
   private isDestroyed?: boolean;
   private disposer?: VoidFunction;
+  private unsubscribeAbort?: VoidFunction;
 
   protected history: History;
 
@@ -136,7 +137,8 @@ export class Route<
 
     applyObservable(this, annotations);
 
-    if (this.config.abortSignal?.aborted) {
+    const signal = config.abortSignal;
+    if (signal?.aborted) {
       this.isDestroyed = true;
     } else {
       this.disposer = reaction(
@@ -159,13 +161,17 @@ export class Route<
         },
         {
           fireImmediately: false,
-          signal: this.config.abortSignal,
           equals: annotation.comparer.structural,
         },
       );
-      this.config.abortSignal?.addEventListener('abort', () => this.destroy(), {
-        once: true,
-      });
+      if (signal?.aborted || this.isDestroyed) {
+        this.#dispose();
+      } else if (signal) {
+        const onAbort = () => this.destroy();
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.unsubscribeAbort = () =>
+          signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 
@@ -542,6 +548,8 @@ export class Route<
   ): Promise<void>;
 
   async open(...args: any[]) {
+    if (this.isDestroyed) return;
+
     const {
       replace,
       state: rawState,
@@ -651,6 +659,8 @@ export class Route<
   protected async confirmOpening(
     trx: NavigationTrx<TInputParams, TQueryParams>,
   ) {
+    if (this.isDestroyed) return;
+
     if (!this.isUpdate) {
       runInAction(() => {
         this.status = 'opening';
@@ -665,6 +675,7 @@ export class Route<
 
     if (this.config.beforeOpen) {
       const feedback = await this.config.beforeOpen(trx);
+      if (this.isDestroyed) return;
 
       if (feedback === false) {
         runInAction(() => {
@@ -702,6 +713,8 @@ export class Route<
         this.history.push(trx.url, trx.state);
       }
     }
+
+    if (this.isDestroyed) return;
 
     if (this.isConfigPathMatched) {
       const wasAlreadyConfirmed = this.status === 'open-confirmed';
@@ -799,11 +812,20 @@ export class Route<
    * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#destroy)
    */
   destroy() {
+    this.#dispose();
+  }
+
+  #dispose() {
     this.isDestroyed = true;
+    this.unsubscribeAbort?.();
+    this.unsubscribeAbort = undefined;
     this.disposer?.();
     this.disposer = undefined;
     this.updateDisposer?.();
     this.updateDisposer = undefined;
+    runInAction(() => {
+      this.status = 'unknown';
+    });
   }
 }
 
