@@ -138,7 +138,7 @@ export class Route<
     applyObservable(this, annotations);
 
     const signal = config.abortSignal;
-    if (signal?.aborted) {
+    if (this.#isInactive) {
       this.isDestroyed = true;
     } else {
       this.disposer = reaction(
@@ -164,7 +164,7 @@ export class Route<
           equals: annotation.comparer.structural,
         },
       );
-      if (signal?.aborted || this.isDestroyed) {
+      if (this.#isInactive) {
         this.#dispose();
       } else if (signal) {
         const onAbort = () => this.destroy();
@@ -548,7 +548,7 @@ export class Route<
   ): Promise<void>;
 
   async open(...args: any[]) {
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
 
     const {
       replace,
@@ -659,7 +659,7 @@ export class Route<
   protected async confirmOpening(
     trx: NavigationTrx<TInputParams, TQueryParams>,
   ) {
-    if (this.isDestroyed || this.config.abortSignal?.aborted) return;
+    if (this.#isInactive) return;
 
     if (!this.isUpdate) {
       runInAction(() => {
@@ -667,7 +667,7 @@ export class Route<
       });
     }
 
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
 
     let skipHistoryUpdate = !!trx.preferSkipHistoryUpdate;
 
@@ -677,7 +677,7 @@ export class Route<
 
     if (this.config.beforeOpen) {
       const feedback = await this.config.beforeOpen(trx);
-      if (this.isDestroyed) return;
+      if (this.#isInactive) return;
 
       if (feedback === false) {
         runInAction(() => {
@@ -704,9 +704,7 @@ export class Route<
       }
     }
 
-    if (this.isDestroyed) {
-      return;
-    }
+    if (this.#isInactive) return;
 
     if (!skipHistoryUpdate) {
       if (trx.replace) {
@@ -716,7 +714,7 @@ export class Route<
       }
     }
 
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
 
     if (this.isConfigPathMatched) {
       const wasAlreadyConfirmed = this.status === 'open-confirmed';
@@ -724,7 +722,7 @@ export class Route<
         this.status = 'open-confirmed';
       });
 
-      if (this.isDestroyed) return;
+      if (this.#isInactive) return;
 
       if (this.isUpdate) {
         this.isUpdate = false;
@@ -747,7 +745,7 @@ export class Route<
   private firstPathMatchingRun = true;
 
   private checkPathMatch = async (isPathMathched: boolean) => {
-    if (this.isDestroyed || this.config.abortSignal?.aborted) return;
+    if (this.#isInactive) return;
 
     if (this.firstPathMatchingRun) {
       this.firstPathMatchingRun = false;
@@ -819,6 +817,10 @@ export class Route<
    */
   destroy() {
     this.#dispose();
+  }
+
+  get #isInactive() {
+    return this.isDestroyed || this.config.abortSignal?.aborted === true;
   }
 
   #dispose() {

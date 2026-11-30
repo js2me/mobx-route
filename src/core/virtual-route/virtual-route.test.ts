@@ -1,5 +1,5 @@
 /** biome-ignore-all lint/nursery/noFloatingPromises: test assertions are intentionally floating */
-import { when } from 'mobx';
+import { observe, when } from 'mobx';
 import { createBrowserHistory } from 'mobx-location-history';
 import {
   afterEach,
@@ -726,6 +726,25 @@ describe('VirtualRoute', () => {
     expect(route.isOpened).toBe(false);
     expect(route.isOpening).toBe(false);
     expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('skips afterOpen if a params observer aborts', async () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute<{ id: string }>({
+      abortSignal: controller.signal,
+      afterOpen,
+    });
+    const unwatch = observe(route, 'params', () => controller.abort());
+
+    try {
+      await route.open({ id: '1' });
+
+      expect(route.isOpened).toBe(false);
+      expect(afterOpen).not.toHaveBeenCalled();
+    } finally {
+      unwatch();
+    }
   });
 
   it('lets an in-flight close finish after manual destruction', async () => {

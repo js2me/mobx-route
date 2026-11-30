@@ -62,20 +62,19 @@ export class VirtualRoute<
   constructor(protected config: VirtualRouteConfiguration<TParams> = {}) {
     const signal = config.abortSignal;
     this.query = config.queryParams ?? routeConfig.get().queryParams;
-    this.params = signal?.aborted
+    this.params = this.#isInactive
       ? null
       : (callFunction(config.initialParams, this) ?? null);
     this.openChecker = config.checkOpened;
     this.skipAutoOpenClose = false;
-    this.isOuterOpened =
-      signal?.aborted || this.isDestroyed
-        ? undefined
-        : this.openChecker?.(this);
+    this.isOuterOpened = this.#isInactive
+      ? undefined
+      : this.openChecker?.(this);
     this.status = this.isOuterOpened ? 'opened' : 'unknown';
 
     applyObservable(this, annotations);
 
-    if (signal?.aborted || this.isDestroyed) {
+    if (this.#isInactive) {
       this.#dispose();
       return;
     }
@@ -83,11 +82,12 @@ export class VirtualRoute<
     this.disposer = reaction(
       () => this.openChecker?.(this),
       action((isOuterOpened) => {
-        if (signal?.aborted || this.isDestroyed) return;
+        if (this.#isInactive) return;
 
         this.isOuterOpened = isOuterOpened;
 
         if (
+          this.#isInactive ||
           this.skipAutoOpenClose ||
           this.status === 'closing' ||
           this.status === 'opening'
@@ -127,7 +127,7 @@ export class VirtualRoute<
         equals: annotation.comparer.structural,
       },
     );
-    if (signal?.aborted || this.isDestroyed) {
+    if (this.#isInactive) {
       this.#dispose();
       return;
     }
@@ -135,7 +135,7 @@ export class VirtualRoute<
       this.config.afterOpen?.(this.params, this);
     }
 
-    if (signal?.aborted || this.isDestroyed) {
+    if (this.#isInactive) {
       this.#dispose();
     } else if (signal) {
       const onAbort = () => this.destroy();
@@ -191,7 +191,7 @@ export class VirtualRoute<
       : [params: TParams, extraParams?: VirtualOpenExtraParams<TQueryParams>]
   ): Promise<void>;
   async open(...args: any[]) {
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
 
     const params = (args[0] ?? null) as unknown as TParams;
     const extra: Maybe<VirtualOpenExtraParams> = args[1];
@@ -221,15 +221,16 @@ export class VirtualRoute<
   }
 
   private async confirmOpening(trx: VirtualRouteTrx) {
-    if (this.isDestroyed || this.config.abortSignal?.aborted) return;
+    if (this.#isInactive) return;
 
     runInAction(() => {
       this.trx = undefined;
       this.status = 'opening';
     });
 
+    if (this.#isInactive) return;
     const canOpen = await this.config.beforeOpen?.(trx.params, this);
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
     if (canOpen === false) {
       runInAction(() => {
         this.status = 'open-rejected';
@@ -239,7 +240,7 @@ export class VirtualRoute<
     }
 
     const opened = await this.config.open?.(trx.params, this);
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
     if (opened === false) {
       runInAction(() => {
         this.status = 'open-rejected';
@@ -252,11 +253,13 @@ export class VirtualRoute<
       if (trx.extra?.query) {
         this.query.update(trx.extra.query, trx.extra.replace);
       }
-      if (this.isDestroyed) return;
+      if (this.#isInactive) return;
 
       this.trx = undefined;
       this.params = trx.params;
+      if (this.#isInactive) return;
       this.status = 'opened';
+      if (this.#isInactive) return;
 
       if (this.isUpdate) {
         this.isUpdate = false;
@@ -270,7 +273,7 @@ export class VirtualRoute<
   }
 
   private async confirmClosing() {
-    if (this.isDestroyed) return;
+    if (this.#isInactive) return;
     if (this.status === 'closed') {
       return true;
     }
@@ -281,14 +284,16 @@ export class VirtualRoute<
       this.status = 'closing';
     });
 
+    // Only abort interrupts an in-flight close. A manual destroy still allows cleanup.
+    if (this.#isAborted) return;
     const canClose = await this.config.beforeClose?.();
-    if (this.config.abortSignal?.aborted) return;
+    if (this.#isAborted) return;
 
     const closed = canClose !== false && this.config.close?.(this) !== false;
-    if (this.config.abortSignal?.aborted) return;
+    if (this.#isAborted) return;
     if (!closed) {
       // An in-flight close may finish after destroy(), but cannot restore state.
-      if (!this.isDestroyed) {
+      if (!this.#isInactive) {
         runInAction(() => {
           this.status = lastStatus;
         });
@@ -298,10 +303,10 @@ export class VirtualRoute<
 
     runInAction(() => {
       this.status = 'closed';
-      this.params = null;
+      if (!this.#isAborted) this.params = null;
     });
 
-    if (this.config.abortSignal?.aborted) return;
+    if (this.#isAborted) return;
     this.config.afterClose?.();
 
     return true;
@@ -309,6 +314,14 @@ export class VirtualRoute<
 
   destroy() {
     this.#dispose();
+  }
+
+  get #isAborted() {
+    return this.config.abortSignal?.aborted === true;
+  }
+
+  get #isInactive() {
+    return this.isDestroyed || this.#isAborted;
   }
 
   #dispose() {
