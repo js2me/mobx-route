@@ -1,5 +1,12 @@
 /** biome-ignore-all lint/nursery/noFloatingPromises: test assertions are intentionally floating */
-import { when } from 'mobx';
+import {
+  getObserverTree,
+  intercept,
+  observable,
+  observe,
+  runInAction,
+  when,
+} from 'mobx';
 import { createBrowserHistory } from 'mobx-location-history';
 import {
   afterEach,
@@ -9,6 +16,7 @@ import {
   expect,
   expectTypeOf,
   it,
+  onTestFinished,
   vi,
 } from 'vitest';
 import { sleep } from 'yummies/async';
@@ -608,6 +616,294 @@ describe('VirtualRoute', () => {
     expect(route.isClosing).toBe(false);
   });
 
+  it('destroys an open route on abort without changing the URL', async () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn();
+    const close = vi.fn(() => history.replace('/other', null));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      afterOpen,
+      close,
+      afterClose,
+    });
+    await route.open();
+    const onOpenedChange = vi.fn();
+    onTestFinished(when(() => !route.isOpened, onOpenedChange));
+
+    controller.abort();
+
+    expect(route.isOpened).toBe(false);
+    expect(onOpenedChange).toHaveBeenCalledOnce();
+    await route.open(undefined, { query: { modal: 'help' } });
+    await route.close();
+    expect(history.locationUrl).toBe('/');
+    expect(afterOpen).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    expect(afterClose).not.toHaveBeenCalled();
+  });
+
+  it('skips initialization hooks when the signal is already aborted', async () => {
+    const initialParams = vi.fn(() => null);
+    const checkOpened = vi.fn(() => true);
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute<{}>({
+      abortSignal: AbortSignal.abort(),
+      initialParams,
+      checkOpened,
+      afterOpen,
+    });
+
+    await route.open();
+    expect(route.isOpened).toBe(false);
+    expect(initialParams).not.toHaveBeenCalled();
+    expect(checkOpened).not.toHaveBeenCalled();
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('destroys the route if the initial afterOpen hook aborts the signal', () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn(() => controller.abort());
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      checkOpened: () => true,
+      afterOpen,
+    });
+
+    expect(afterOpen).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+  });
+
+  it.each([
+    false,
+    true,
+  ])('disposes reactions if the initial afterOpen throws with abort=%s', (abort) => {
+    const controller = new AbortController();
+    const opened = observable.box(true);
+
+    expect(() =>
+      createVirtualRoute({
+        abortSignal: controller.signal,
+        checkOpened: () => opened.get(),
+        afterOpen: (_, route) => {
+          onTestFinished(() => route.destroy());
+          if (abort) controller.abort();
+          throw new Error('afterOpen failed');
+        },
+      }),
+    ).toThrow('afterOpen failed');
+    expect(getObserverTree(opened).observers).toBeUndefined();
+  });
+
+  it('skips auto-open params if the initial reaction aborts the signal', () => {
+    const controller = new AbortController();
+    const checkOpened = vi
+      .fn(() => {
+        controller.abort();
+        return true;
+      })
+      .mockReturnValueOnce(false);
+    const getAutoOpenParams = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      checkOpened,
+      getAutoOpenParams,
+    });
+
+    expect(checkOpened).toHaveBeenCalledTimes(2);
+    expect(getAutoOpenParams).not.toHaveBeenCalled();
+    expect(route.isOpened).toBe(false);
+  });
+
+  it.each([
+    'beforeOpen',
+    'open',
+  ] as const)('does not change the URL if %s aborts', async (hook) => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const open = vi.fn(hook === 'open' ? abort : undefined);
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      beforeOpen: hook === 'beforeOpen' ? abort : undefined,
+      open,
+      afterOpen,
+    });
+
+    await route.open(undefined, { query: { modal: 'help' } });
+
+    expect(open).toHaveBeenCalledTimes(hook === 'open' ? 1 : 0);
+    expect(history.locationUrl).toBe('/');
+    expect(route.isOpened).toBe(false);
+    expect(route.isOpening).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('skips afterOpen if a params observer aborts', async () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute<{ id: string }>({
+      abortSignal: controller.signal,
+      afterOpen,
+    });
+    onTestFinished(observe(route, 'params', () => controller.abort()));
+
+    await route.open({ id: '1' });
+
+    expect(route.isOpened).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('stays closed if a MobX status intercept aborts before the open commit', async () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      afterOpen,
+    });
+    onTestFinished(() => route.destroy());
+    onTestFinished(
+      intercept(route, (change) => {
+        if (
+          change.type === 'update' &&
+          change.name === 'status' &&
+          change.newValue === 'opened'
+        ) {
+          controller.abort();
+        }
+        return change;
+      }),
+    );
+    await route.open();
+    expect(controller.signal.aborted).toBe(true);
+    expect(route.isOpened).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'automatic close',
+    'explicit close',
+    'explicit close followed by abort',
+  ])('handles a pending %s after manual destruction', async (kind) => {
+    const controller = new AbortController();
+    const opened = observable.box(true);
+    const pendingClose = Promise.withResolvers<void>();
+    const beforeClose = vi.fn(() => pendingClose.promise);
+    const close = vi.fn(() => history.replace('/other', null));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      checkOpened: () => opened.get(),
+      beforeClose,
+      close,
+      afterClose,
+    });
+
+    const explicit = kind !== 'automatic close';
+    const closing = explicit
+      ? route.close()
+      : runInAction(() => opened.set(false));
+    expect(beforeClose).toHaveBeenCalledOnce();
+    route.destroy();
+    if (kind === 'explicit close followed by abort') controller.abort();
+    pendingClose.resolve();
+
+    const completes = kind === 'explicit close';
+    await expect(closing ?? pendingClose.promise).resolves.toBe(
+      completes ? true : undefined,
+    );
+    expect(route.isClosing).toBe(false);
+    expect(route.isOpened).toBe(false);
+    expect(close).toHaveBeenCalledTimes(completes ? 1 : 0);
+    expect(afterClose).toHaveBeenCalledTimes(completes ? 1 : 0);
+    expect(history.location.pathname).toBe(completes ? '/other' : '/');
+  });
+
+  it.each([
+    'beforeClose',
+    'close',
+  ] as const)('does not restore opening after destroy when %s vetoes closing', async (vetoHook) => {
+    const pendingOpen = Promise.withResolvers<void>();
+    const pendingClose = Promise.withResolvers<void>();
+    const close = vi.fn(() => (vetoHook === 'close' ? false : undefined));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      beforeOpen: () => pendingOpen.promise,
+      beforeClose: async () => {
+        await pendingClose.promise;
+        if (vetoHook === 'beforeClose') return false;
+      },
+      close,
+      afterClose,
+    });
+
+    const opening = route.open();
+    expect(route.isOpening).toBe(true);
+    const closing = route.close();
+    expect(route.isClosing).toBe(true);
+    route.destroy();
+    pendingClose.resolve();
+    await expect(closing).resolves.toBeUndefined();
+    pendingOpen.resolve();
+    await opening;
+
+    expect(route.isOpening).toBe(false);
+    expect(route.isClosing).toBe(false);
+    expect(route.isOpened).toBe(false);
+    expect(close).toHaveBeenCalledTimes(vetoHook === 'close' ? 1 : 0);
+    expect(afterClose).not.toHaveBeenCalled();
+  });
+
+  it('skips afterClose if an observer aborts while closing is committed', async () => {
+    const controller = new AbortController();
+    const afterClose = vi.fn();
+    const route = createVirtualRoute<{ id: string }>({
+      abortSignal: controller.signal,
+      afterClose,
+    });
+    await route.open({ id: '1' });
+    onTestFinished(
+      when(
+        () => route.params === null,
+        () => controller.abort(),
+      ),
+    );
+
+    await route.close();
+
+    expect(afterClose).not.toHaveBeenCalled();
+    expect(route.isOpened).toBe(false);
+  });
+
+  it.each([
+    'beforeClose',
+    'close',
+  ] as const)('interrupts closing if %s aborts', async (hook) => {
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const close = vi.fn(
+      hook === 'close' ? abort : () => history.replace('/other', null),
+    );
+    const afterClose = vi.fn();
+    const route = createVirtualRoute<{ id: string }>({
+      abortSignal: controller.signal,
+      beforeClose: hook === 'beforeClose' ? abort : undefined,
+      close,
+      afterClose,
+    });
+    const params = { id: '1' };
+    await route.open(params);
+
+    await expect(route.close()).resolves.toBeUndefined();
+
+    expect(history.locationUrl).toBe('/');
+    expect(route.params).toEqual(params);
+    expect(route.isOpened).toBe(false);
+    expect(route.isClosing).toBe(false);
+    expect(close).toHaveBeenCalledTimes(hook === 'close' ? 1 : 0);
+    expect(afterClose).not.toHaveBeenCalled();
+  });
+
   it('should handle concurrent open operations correctly', async () => {
     const route = new VirtualRoute<{}>();
 
@@ -618,6 +914,29 @@ describe('VirtualRoute', () => {
 
     expect(route.isOpened).toBe(true);
     expect(route.isOpening).toBe(false);
+  });
+
+  it('can auto-close after a manual open finishes while an earlier one is pending', async ({
+    signal,
+  }) => {
+    const checker = observable.box(true);
+    const first = Promise.withResolvers<boolean>();
+    const afterClose = vi.fn();
+    const route = createVirtualRoute<{ id: string }>({
+      abortSignal: signal,
+      checkOpened: () => checker.get(),
+      beforeOpen: ({ id }) => (id === 'first' ? first.promise : undefined),
+      afterClose,
+    });
+
+    const opening = route.open({ id: 'first' });
+    await route.open({ id: 'second' });
+    runInAction(() => checker.set(false));
+    first.resolve(false);
+    await opening;
+
+    expect(afterClose).toHaveBeenCalledOnce();
+    expect(route.params).toBeNull();
   });
 
   it('should enforce type safety: required params when TParams has required fields', () => {
@@ -775,6 +1094,48 @@ describe('VirtualRoute', () => {
     sleep(10);
     await vi.runAllTimersAsync();
     expect(checkOpenedFn).toBeCalledTimes(2);
+  });
+
+  it('applies a checker added after creation, then handles replacement and removal', async ({
+    signal,
+  }) => {
+    const route = createVirtualRoute({ abortSignal: signal });
+    await route.open();
+
+    const first = observable.box(false);
+    route.setOpenChecker(() => first.get());
+    expect(route.isClosing).toBe(true);
+    await when(() => !route.isClosing, { signal });
+    expect(route.isOpened).toBe(false);
+
+    const replacement = vi.fn(() => true);
+    route.setOpenChecker(replacement);
+    await when(() => route.isOpened, { signal });
+    expect(replacement).toHaveBeenCalledOnce();
+    expect(getObserverTree(first).observers).toBeUndefined();
+
+    route.setOpenChecker(undefined);
+    expect(route.isOuterOpened).toBeUndefined();
+    expect(route.isClosing).toBe(true);
+    await when(() => !route.isClosing, { signal });
+    expect(route.isOpened).toBe(false);
+  });
+
+  it('disposes the checker when its first evaluation aborts', () => {
+    const controller = new AbortController();
+    const opened = observable.box(true);
+    const checkOpened = vi.fn(() => {
+      const result = opened.get();
+      controller.abort();
+      return result;
+    });
+    const route = createVirtualRoute({ abortSignal: controller.signal });
+
+    route.setOpenChecker(checkOpened);
+
+    expect(checkOpened).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+    expect(getObserverTree(opened).observers).toBeUndefined();
   });
 
   it('count of checkOpened function calls due to isOpened getter usage', async () => {

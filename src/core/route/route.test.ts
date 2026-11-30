@@ -1,6 +1,6 @@
 /** biome-ignore-all lint/nursery/noFloatingPromises: test assertions are intentionally floating */
 
-import { observable, reaction, when } from 'mobx';
+import { observable, observe, reaction, runInAction, when } from 'mobx';
 import {
   createBrowserHistory,
   createHashHistory,
@@ -13,12 +13,14 @@ import {
   expect,
   expectTypeOf,
   it,
+  onTestFinished,
   vi,
 } from 'vitest';
 import { sleep } from 'yummies/async';
 import { routeConfig } from '../config/index.js';
 import { RouteGroup } from '../route-group/route-group.js';
 import { mockHistory } from '../test-utils/mock-history.js';
+import { createVirtualRoute } from '../virtual-route/virtual-route.js';
 import { createRoute, Route } from './route.js';
 import type { InputPathParam } from './route.types.js';
 
@@ -532,6 +534,7 @@ describe('route', () => {
         beforeOpenFn(...args);
       },
     });
+    onTestFinished(() => route.destroy());
 
     expect(history.location.pathname).toBe('/');
 
@@ -562,6 +565,7 @@ describe('route', () => {
         return false;
       },
     });
+    onTestFinished(() => route.destroy());
 
     expect(history.location.pathname).toBe('/');
 
@@ -575,9 +579,7 @@ describe('route', () => {
     expect(history.location.pathname).toBe('/foo');
   });
 
-  it('beforeOpen should be able to redirect to another route', async ({
-    signal,
-  }) => {
+  it('beforeOpen should be able to redirect to another route', async () => {
     vi.useFakeTimers();
 
     const beforeOpenCall = vi.fn();
@@ -591,7 +593,10 @@ describe('route', () => {
           replace: true,
         };
       },
-      abortSignal: signal,
+    });
+    onTestFinished(() => {
+      route.destroy();
+      vi.useRealTimers();
     });
 
     expect(history.location.pathname).toBe('/');
@@ -607,8 +612,6 @@ describe('route', () => {
     expect(route.isOpened).toBe(false);
 
     expect(history.location.pathname).toBe('/baz');
-
-    vi.useRealTimers();
 
     expect(beforeOpenCall).toBeCalledTimes(1);
   });
@@ -1195,6 +1198,172 @@ describe('route', () => {
     expect(route.isOpened).toBe(false);
   });
 
+  it.each([
+    'path',
+    'virtual',
+  ])('destroys a %s route even if an earlier listener stops abort propagation', async (kind) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    signal.addEventListener('abort', (event) =>
+      event.stopImmediatePropagation(),
+    );
+    const route =
+      kind === 'path'
+        ? createRoute('/test', { abortSignal: signal })
+        : createVirtualRoute({ abortSignal: signal });
+    await route.open();
+    const onClosed = vi.fn();
+    onTestFinished(when(() => !route.isOpened, onClosed));
+
+    controller.abort();
+
+    expect(route.isOpened).toBe(false);
+    expect(onClosed).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    'path',
+    'virtual',
+  ])('removes the abort listener when a %s route is destroyed manually', (kind) => {
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, 'addEventListener');
+    const remove = vi.spyOn(controller.signal, 'removeEventListener');
+    const config = { abortSignal: controller.signal };
+    const route =
+      kind === 'path'
+        ? createRoute('/test', config)
+        : createVirtualRoute(config);
+    const destroy = vi.spyOn(route, 'destroy');
+
+    route.destroy();
+
+    const listener = add.mock.calls.find(([type]) => type === 'abort')?.[1];
+    expect(listener).toBeTypeOf('function');
+    expect(remove).toHaveBeenCalledWith('abort', listener);
+    controller.abort();
+    expect(destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls a subclass destroy override when the signal aborts', () => {
+    const controller = new AbortController();
+    const onDestroy = vi.fn();
+    class CustomRoute extends Route<'/test'> {
+      destroy() {
+        onDestroy();
+        super.destroy();
+      }
+    }
+    new CustomRoute('/test', { abortSignal: controller.signal });
+
+    controller.abort();
+
+    expect(onDestroy).toHaveBeenCalledOnce();
+  });
+
+  it('destroys the route if the signal is aborted during its initial open', async () => {
+    history.replace('/test', null);
+    const controller = new AbortController();
+    const afterOpen = vi.fn(() => controller.abort());
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      afterOpen,
+    });
+
+    expect(afterOpen).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+    history.push('/other');
+    await route.open();
+    expect(history.location.pathname).toBe('/other');
+    expect(afterOpen).toHaveBeenCalledOnce();
+  });
+
+  it('does not call beforeOpen if an opening observer aborts the route', async () => {
+    const controller = new AbortController();
+    const beforeOpen = vi.fn();
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      beforeOpen,
+    });
+    onTestFinished(
+      when(
+        () => route.isOpening,
+        () => controller.abort(),
+      ),
+    );
+
+    await route.open();
+
+    expect(beforeOpen).not.toHaveBeenCalled();
+    expect(route.isOpening).toBe(false);
+    expect(history.location.pathname).toBe('/');
+  });
+
+  it.each([
+    ['afterOpen', 'open-confirmed'],
+    ['afterClose', 'closed'],
+  ] as const)('skips %s if a path match status observer aborts', async (hook, status) => {
+    const controller = new AbortController();
+    const lifecycleHook = vi.fn();
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      [hook]: lifecycleHook,
+    });
+    onTestFinished(() => route.destroy());
+    if (hook === 'afterClose') await route.open();
+
+    onTestFinished(
+      observe(route, (change) => {
+        if (
+          change.type === 'update' &&
+          change.name === 'status' &&
+          change.newValue === status
+        ) {
+          controller.abort();
+        }
+      }),
+    );
+    if (hook === 'afterClose') history.push('/other');
+    else await route.open();
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(lifecycleHook).not.toHaveBeenCalled();
+  });
+
+  it('does not navigate if aborted while beforeOpen is pending', async () => {
+    const controller = new AbortController();
+    const beforeOpen = Promise.withResolvers<void>();
+    const afterOpen = vi.fn();
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      beforeOpen: () => beforeOpen.promise,
+      afterOpen,
+    });
+
+    const opening = route.open();
+    expect(route.isOpening).toBe(true);
+    controller.abort();
+    beforeOpen.resolve();
+    await opening;
+
+    expect(history.location.pathname).toBe('/');
+    expect(route.isOpening).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('marks an open route as closed on abort without navigating', async () => {
+    const controller = new AbortController();
+    const route = createRoute('/test', { abortSignal: controller.signal });
+    await route.open();
+    const onClose = vi.fn();
+    onTestFinished(when(() => !route.isOpened, onClose));
+
+    controller.abort();
+
+    expect(route.isOpened).toBe(false);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(history.location.pathname).toBe('/test');
+  });
+
   it('should return false for isOpened after destroy', async () => {
     const route = new Route('/destroy-check');
 
@@ -1205,6 +1374,20 @@ describe('route', () => {
     route.destroy();
 
     expect(route.isOpened).toBe(false);
+  });
+
+  it('invalidates isOpening when destroyed before opening is confirmed', () => {
+    const route = createRoute('/test');
+    onTestFinished(() => route.destroy());
+    onTestFinished(reaction(() => route.isOpening, vi.fn()));
+
+    runInAction(() => {
+      history.push('/test');
+      expect(route.isOpening).toBe(true);
+      route.destroy();
+    });
+
+    expect(route.isOpening).toBe(false);
   });
 
   it('matchPath should parse explicit path argument', () => {
@@ -1218,6 +1401,13 @@ describe('route', () => {
         id: '42',
       },
     });
+  });
+
+  it('validates a route pattern even when the pathname is too short', () => {
+    const route = createRoute('/long/:x:y', {
+      abortSignal: AbortSignal.abort(),
+    });
+    expect(() => route.matchPath('/')).toThrow('Missing text before "y"');
   });
 
   it('should navigate on the same route with actual path params', async () => {
@@ -1324,6 +1514,29 @@ describe('route', () => {
 
     expect(afterOpenFn).toBeCalledTimes(1);
     expect(afterUpdateFn).toBeCalledTimes(1);
+  });
+
+  it.each([
+    'path',
+    'virtual',
+  ])('skips afterUpdate for a %s route when an earlier abort listener changes the query', async (kind) => {
+    const controller = new AbortController();
+    const query = routeConfig.get().queryParams;
+    controller.signal.addEventListener('abort', () =>
+      query.update({ tab: 'profile' }),
+    );
+    const afterUpdate = vi.fn();
+    const config = { abortSignal: controller.signal, afterUpdate };
+    const route =
+      kind === 'path'
+        ? createRoute('/test', config)
+        : createVirtualRoute(config);
+    await route.open();
+
+    controller.abort();
+
+    expect(query.data).toEqual({ tab: 'profile' });
+    expect(afterUpdate).not.toHaveBeenCalled();
   });
 
   it('afterUpdate should NOT fire when route is closed', async () => {
@@ -1995,8 +2208,8 @@ describe('route', () => {
           };
         }
       },
-      abortSignal: AbortSignal.timeout(5000),
     });
+    onTestFinished(() => dashboardRoute.destroy());
 
     history.push('/dashboard');
 
