@@ -1,6 +1,6 @@
 /** biome-ignore-all lint/nursery/noFloatingPromises: test assertions are intentionally floating */
 
-import { observable, reaction, when } from 'mobx';
+import { observable, observe, reaction, runInAction, when } from 'mobx';
 import {
   createBrowserHistory,
   createHashHistory,
@@ -13,12 +13,14 @@ import {
   expect,
   expectTypeOf,
   it,
+  onTestFinished,
   vi,
 } from 'vitest';
 import { sleep } from 'yummies/async';
 import { routeConfig } from '../config/index.js';
 import { RouteGroup } from '../route-group/route-group.js';
 import { mockHistory } from '../test-utils/mock-history.js';
+import { createVirtualRoute } from '../virtual-route/virtual-route.js';
 import { createRoute, Route } from './route.js';
 import type { InputPathParam } from './route.types.js';
 
@@ -1215,6 +1217,22 @@ describe('route', () => {
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
+  it('calls a subclass destroy override when the signal aborts', () => {
+    const controller = new AbortController();
+    const onDestroy = vi.fn();
+    class CustomRoute extends Route<'/test'> {
+      destroy() {
+        onDestroy();
+        super.destroy();
+      }
+    }
+    new CustomRoute('/test', { abortSignal: controller.signal });
+
+    controller.abort();
+
+    expect(onDestroy).toHaveBeenCalledOnce();
+  });
+
   it('destroys the route if the signal is aborted during its initial open', async () => {
     history.replace('/test', null);
     const controller = new AbortController();
@@ -1253,6 +1271,37 @@ describe('route', () => {
     } finally {
       unwatch();
     }
+  });
+
+  it.each([
+    ['afterOpen', 'open-confirmed'],
+    ['afterClose', 'closed'],
+  ] as const)('skips %s if a path match status observer aborts', async (hook, status) => {
+    const controller = new AbortController();
+    const lifecycleHook = vi.fn();
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      [hook]: lifecycleHook,
+    });
+    onTestFinished(() => route.destroy());
+    if (hook === 'afterClose') await route.open();
+
+    onTestFinished(
+      observe(route, (change) => {
+        if (
+          change.type === 'update' &&
+          change.name === 'status' &&
+          change.newValue === status
+        ) {
+          controller.abort();
+        }
+      }),
+    );
+    if (hook === 'afterClose') history.push('/other');
+    else await route.open();
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(lifecycleHook).not.toHaveBeenCalled();
   });
 
   it('does not navigate if aborted while beforeOpen is pending', async () => {
@@ -1304,6 +1353,20 @@ describe('route', () => {
     route.destroy();
 
     expect(route.isOpened).toBe(false);
+  });
+
+  it('invalidates isOpening when destroyed before opening is confirmed', () => {
+    const route = createRoute('/test');
+    onTestFinished(() => route.destroy());
+    onTestFinished(reaction(() => route.isOpening, vi.fn()));
+
+    runInAction(() => {
+      history.push('/test');
+      expect(route.isOpening).toBe(true);
+      route.destroy();
+    });
+
+    expect(route.isOpening).toBe(false);
   });
 
   it('matchPath should parse explicit path argument', () => {
@@ -1423,6 +1486,29 @@ describe('route', () => {
 
     expect(afterOpenFn).toBeCalledTimes(1);
     expect(afterUpdateFn).toBeCalledTimes(1);
+  });
+
+  it.each([
+    'path',
+    'virtual',
+  ])('skips afterUpdate for a %s route when an earlier abort listener changes the query', async (kind) => {
+    const controller = new AbortController();
+    const query = routeConfig.get().queryParams;
+    controller.signal.addEventListener('abort', () =>
+      query.update({ tab: 'profile' }),
+    );
+    const afterUpdate = vi.fn();
+    const config = { abortSignal: controller.signal, afterUpdate };
+    const route =
+      kind === 'path'
+        ? createRoute('/test', config)
+        : createVirtualRoute(config);
+    await route.open();
+
+    controller.abort();
+
+    expect(query.data).toEqual({ tab: 'profile' });
+    expect(afterUpdate).not.toHaveBeenCalled();
   });
 
   it('afterUpdate should NOT fire when route is closed', async () => {

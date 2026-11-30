@@ -1,5 +1,12 @@
 /** biome-ignore-all lint/nursery/noFloatingPromises: test assertions are intentionally floating */
-import { observe, when } from 'mobx';
+import {
+  getObserverTree,
+  intercept,
+  observable,
+  observe,
+  runInAction,
+  when,
+} from 'mobx';
 import { createBrowserHistory } from 'mobx-location-history';
 import {
   afterEach,
@@ -9,6 +16,7 @@ import {
   expect,
   expectTypeOf,
   it,
+  onTestFinished,
   vi,
 } from 'vitest';
 import { sleep } from 'yummies/async';
@@ -690,6 +698,27 @@ describe('VirtualRoute', () => {
     expect(route.isOpened).toBe(false);
   });
 
+  it.each([
+    false,
+    true,
+  ])('disposes reactions if the initial afterOpen throws with abort=%s', (abort) => {
+    const controller = new AbortController();
+    const opened = observable.box(true);
+
+    expect(() =>
+      createVirtualRoute({
+        abortSignal: controller.signal,
+        checkOpened: () => opened.get(),
+        afterOpen: (_, route) => {
+          onTestFinished(() => route.destroy());
+          if (abort) controller.abort();
+          throw new Error('afterOpen failed');
+        },
+      }),
+    ).toThrow('afterOpen failed');
+    expect(getObserverTree(opened).observers).toBeUndefined();
+  });
+
   it('skips auto-open params if the initial reaction aborts the signal', () => {
     const controller = new AbortController();
     const checkOpened = vi
@@ -747,6 +776,32 @@ describe('VirtualRoute', () => {
     }
   });
 
+  it('stays closed if a MobX status intercept aborts before the open commit', async () => {
+    const controller = new AbortController();
+    const afterOpen = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      afterOpen,
+    });
+    onTestFinished(() => route.destroy());
+    onTestFinished(
+      intercept(route, (change) => {
+        if (
+          change.type === 'update' &&
+          change.name === 'status' &&
+          change.newValue === 'opened'
+        ) {
+          controller.abort();
+        }
+        return change;
+      }),
+    );
+    await route.open();
+    expect(controller.signal.aborted).toBe(true);
+    expect(route.isOpened).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
   it('lets an in-flight close finish after manual destruction', async () => {
     const close = vi.fn();
     const afterClose = vi.fn();
@@ -760,6 +815,40 @@ describe('VirtualRoute', () => {
     expect(close).toHaveBeenCalledOnce();
     expect(afterClose).toHaveBeenCalledOnce();
     expect(route.isOpened).toBe(false);
+  });
+
+  it.each([
+    'automatic close',
+    'explicit close followed by abort',
+  ])('cancels a pending %s after manual destruction', async (kind) => {
+    const controller = new AbortController();
+    const opened = observable.box(true);
+    const pendingClose = Promise.withResolvers<void>();
+    const beforeClose = vi.fn(() => pendingClose.promise);
+    const close = vi.fn(() => history.replace('/other', null));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      checkOpened: () => opened.get(),
+      beforeClose,
+      close,
+      afterClose,
+    });
+
+    const explicit = kind !== 'automatic close';
+    const closing = explicit
+      ? route.close()
+      : runInAction(() => opened.set(false));
+    expect(beforeClose).toHaveBeenCalledOnce();
+    route.destroy();
+    if (explicit) controller.abort();
+    pendingClose.resolve();
+
+    await expect(closing ?? pendingClose.promise).resolves.toBeUndefined();
+    expect(route.isClosing).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    expect(afterClose).not.toHaveBeenCalled();
+    expect(history.location.pathname).toBe('/');
   });
 
   it.each([

@@ -5,6 +5,7 @@ import * as annotation from 'yummies/mobx';
 import { applyObservable, type ObservableAnnotationsArray } from 'yummies/mobx';
 import type { AnyObject, EmptyObject, IsPartial, Maybe } from 'yummies/types';
 import { routeConfig } from '../config/index.js';
+import { RouteLifetime } from '../route-lifetime.js';
 import type {
   AbstractVirtualRoute,
   VirtualOpenExtraParams,
@@ -14,7 +15,7 @@ import type {
 
 const annotations: ObservableAnnotationsArray<VirtualRoute<any>> = [
   [annotation.observable, 'params'],
-  [annotation.observableRef, 'status', 'trx', 'openChecker', 'isOuterOpened'],
+  [annotation.observableRef, 'status', 'openChecker', 'isOuterOpened'],
   [annotation.computed, 'isOpened', 'isOpening', 'isClosing'],
   [action, 'setOpenChecker', 'open', 'close', 'destroy'],
 ];
@@ -29,12 +30,12 @@ export class VirtualRoute<
   TQueryParams extends Record<string, any> = AnyObject,
 > implements AbstractVirtualRoute<TParams, TQueryParams>
 {
-  private isDestroyed?: boolean;
-  private disposer?: VoidFunction;
-  private unsubscribeAbort?: VoidFunction;
+  private readonly lifetime = new RouteLifetime(() => {
+    this.setStatus('unknown');
+  });
 
   query: IQueryParams;
-  params: TParams | null;
+  params: TParams | null = null;
 
   protected status:
     | 'opening'
@@ -42,17 +43,11 @@ export class VirtualRoute<
     | 'opened'
     | 'closing'
     | 'closed'
-    | 'unknown';
+    | 'unknown' = 'unknown';
 
   private openChecker: Maybe<VirtualRouteConfiguration<TParams>['checkOpened']>;
 
-  private trx: Maybe<VirtualRouteTrx>;
-
-  private skipAutoOpenClose: boolean;
-
-  private isUpdate = false;
-
-  private updateDisposer?: VoidFunction;
+  private manualTransitions = 0;
 
   /**
    * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isouteropened)
@@ -60,88 +55,77 @@ export class VirtualRoute<
   isOuterOpened: boolean | undefined;
 
   constructor(protected config: VirtualRouteConfiguration<TParams> = {}) {
-    const signal = config.abortSignal;
     this.query = config.queryParams ?? routeConfig.get().queryParams;
-    this.params = this.#isInactive
-      ? null
-      : (callFunction(config.initialParams, this) ?? null);
-    this.openChecker = config.checkOpened;
-    this.skipAutoOpenClose = false;
-    this.isOuterOpened = this.#isInactive
-      ? undefined
-      : this.openChecker?.(this);
-    this.status = this.isOuterOpened ? 'opened' : 'unknown';
-
-    applyObservable(this, annotations);
-
-    if (this.#isInactive) {
-      this.#dispose();
-      return;
-    }
-
-    this.disposer = reaction(
-      () => this.openChecker?.(this),
-      action((isOuterOpened) => {
-        if (this.#isInactive) return;
-
-        this.isOuterOpened = isOuterOpened;
-
-        if (
-          this.#isInactive ||
-          this.skipAutoOpenClose ||
-          this.status === 'closing' ||
-          this.status === 'opening'
-        ) {
-          return;
-        }
-
-        if (this.isOuterOpened) {
-          if (this.status === 'opened') {
-            return;
-          }
-          void this.confirmOpening({
-            params: this.params ?? null,
-            ...this.config.getAutoOpenParams?.(this),
-          });
-        } else {
-          if (this.status === 'closed' || this.status === 'unknown') {
-            return;
-          }
-          void this.confirmClosing();
-        }
-      }),
-      { fireImmediately: true },
-    );
-    this.updateDisposer = reaction(
+    this.lifetime.initialize(
+      config.abortSignal,
+      () => this.destroy(),
       () => {
-        if (this.status !== 'opened') return undefined;
-        return this.query.data;
-      },
-      (value, prevValue) => {
-        if (prevValue === undefined) return;
-        if (value === undefined) return;
-        this.config.afterUpdate?.(this.params, this);
-      },
-      {
-        fireImmediately: false,
-        equals: annotation.comparer.structural,
+        this.readInitialState();
+        applyObservable(this, annotations);
+        if (this.lifetime.isInactive) return;
+
+        this.lifetime.add(
+          reaction(
+            () =>
+              this.lifetime.isInactive ? undefined : this.openChecker?.(this),
+            action((isOpened) => this.onOuterOpenChanged(isOpened)),
+            { fireImmediately: true },
+          ),
+        );
+        if (this.lifetime.isInactive) return;
+
+        this.lifetime.add(
+          reaction(
+            () => (this.status === 'opened' ? this.query.data : undefined),
+            (value, prevValue) => {
+              if (value !== undefined && prevValue !== undefined) {
+                this.notifyOpened(true);
+              }
+            },
+            { equals: annotation.comparer.structural },
+          ),
+        );
+        if (this.status === 'opened') this.notifyOpened(false);
       },
     );
-    if (this.#isInactive) {
-      this.#dispose();
+  }
+
+  private readInitialState() {
+    if (this.lifetime.isInactive) return;
+    const params = callFunction(this.config.initialParams, this) ?? null;
+    if (this.lifetime.isInactive) return;
+    this.params = params;
+
+    this.openChecker = this.config.checkOpened;
+    const isOpened = this.openChecker?.(this);
+    if (this.lifetime.isInactive) return;
+    this.isOuterOpened = isOpened;
+    this.status = isOpened ? 'opened' : 'unknown';
+  }
+
+  private onOuterOpenChanged(isOpened: boolean | undefined) {
+    if (this.lifetime.isInactive) return;
+    this.isOuterOpened = isOpened;
+    if (
+      this.lifetime.isInactive ||
+      this.manualTransitions ||
+      this.status === 'closing' ||
+      this.status === 'opening'
+    ) {
       return;
     }
-    if (this.status === 'opened') {
-      this.config.afterOpen?.(this.params, this);
-    }
 
-    if (this.#isInactive) {
-      this.#dispose();
-    } else if (signal) {
-      const onAbort = () => this.destroy();
-      signal.addEventListener('abort', onAbort, { once: true });
-      this.unsubscribeAbort = () =>
-        signal.removeEventListener('abort', onAbort);
+    if (isOpened && this.status !== 'opened') {
+      void this.confirmOpening({
+        params: this.params,
+        ...this.config.getAutoOpenParams?.(this),
+      });
+    } else if (
+      !isOpened &&
+      this.status !== 'closed' &&
+      this.status !== 'unknown'
+    ) {
+      void this.confirmClosing('automatic');
     }
   }
 
@@ -150,9 +134,9 @@ export class VirtualRoute<
    */
   get isOpened() {
     return (
-      !this.isDestroyed &&
       this.status === 'opened' &&
-      this.isOuterOpened !== false
+      this.isOuterOpened !== false &&
+      !this.lifetime.isInactive
     );
   }
 
@@ -160,14 +144,14 @@ export class VirtualRoute<
    * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isopening)
    */
   get isOpening() {
-    return this.status === 'opening';
+    return this.status === 'opening' && !this.lifetime.isInactive;
   }
 
   /**
    * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isclosing)
    */
   get isClosing() {
-    return this.status === 'closing';
+    return this.status === 'closing' && !this.lifetime.isInactive;
   }
 
   /**
@@ -191,61 +175,42 @@ export class VirtualRoute<
       : [params: TParams, extraParams?: VirtualOpenExtraParams<TQueryParams>]
   ): Promise<void>;
   async open(...args: any[]) {
-    if (this.#isInactive) return;
-
-    const params = (args[0] ?? null) as unknown as TParams;
-    const extra: Maybe<VirtualOpenExtraParams> = args[1];
-
-    this.isUpdate = this.status === 'opened';
-    this.skipAutoOpenClose = true;
-
-    this.trx = {
-      params,
-      extra,
-      manual: true,
-    };
-
-    await this.confirmOpening(this.trx);
-
-    this.skipAutoOpenClose = false;
+    return this.runManualTransition(() =>
+      this.confirmOpening({ params: args[0] ?? null, extra: args[1] }),
+    );
   }
 
   /**
    * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#close)
    */
   async close() {
-    this.skipAutoOpenClose = true;
-    const result = await this.confirmClosing();
-    this.skipAutoOpenClose = false;
-    return result;
+    return this.runManualTransition(() => this.confirmClosing('manual'));
+  }
+
+  private async runManualTransition<T>(run: () => Promise<T>) {
+    if (this.lifetime.isInactive) return;
+    this.manualTransitions++;
+    try {
+      return await run();
+    } finally {
+      this.manualTransitions--;
+    }
   }
 
   private async confirmOpening(trx: VirtualRouteTrx) {
-    if (this.#isInactive) return;
-
-    runInAction(() => {
-      this.trx = undefined;
-      this.status = 'opening';
-    });
-
-    if (this.#isInactive) return;
+    if (this.lifetime.isInactive) return;
+    const isUpdate = this.status === 'opened';
+    this.setStatus('opening');
+    if (this.lifetime.isInactive) return;
     const canOpen = await this.config.beforeOpen?.(trx.params, this);
-    if (this.#isInactive) return;
-    if (canOpen === false) {
-      runInAction(() => {
-        this.status = 'open-rejected';
-        this.trx = undefined;
-      });
-      return;
-    }
+    if (this.lifetime.isInactive) return;
 
-    const opened = await this.config.open?.(trx.params, this);
-    if (this.#isInactive) return;
-    if (opened === false) {
-      runInAction(() => {
-        this.status = 'open-rejected';
-        this.trx = undefined;
-      });
+    const opened =
+      canOpen !== false &&
+      (await this.config.open?.(trx.params, this)) !== false;
+    if (this.lifetime.isInactive) return;
+    if (!opened) {
+      this.setStatus('open-rejected');
       return;
     }
 
@@ -253,88 +218,57 @@ export class VirtualRoute<
       if (trx.extra?.query) {
         this.query.update(trx.extra.query, trx.extra.replace);
       }
-      if (this.#isInactive) return;
-
-      this.trx = undefined;
+      if (this.lifetime.isInactive) return;
       this.params = trx.params;
-      if (this.#isInactive) return;
+      if (this.lifetime.isInactive) return;
       this.status = 'opened';
-      if (this.#isInactive) return;
-
-      if (this.isUpdate) {
-        this.isUpdate = false;
-        this.config.afterUpdate?.(this.params!, this);
-      } else {
-        this.config.afterOpen?.(this.params!, this);
-      }
+      this.notifyOpened(isUpdate);
     });
-
-    return true;
   }
 
-  private async confirmClosing() {
-    if (this.#isInactive) return;
-    if (this.status === 'closed') {
-      return true;
-    }
+  private notifyOpened(isUpdate: boolean) {
+    if (this.lifetime.isInactive) return;
+    const hook = isUpdate ? this.config.afterUpdate : this.config.afterOpen;
+    hook?.call(this.config, this.params, this);
+  }
 
+  private async confirmClosing(mode: 'manual' | 'automatic') {
+    if (this.status === 'closed') return true;
     const lastStatus = this.status;
 
-    runInAction(() => {
-      this.status = 'closing';
-    });
-
-    // Only abort interrupts an in-flight close. A manual destroy still allows cleanup.
-    if (this.#isAborted) return;
+    // An explicit close that has already started may finish after manual disposal.
+    const isCancelled = () =>
+      mode === 'manual' ? this.lifetime.isAborted : this.lifetime.isInactive;
+    this.setStatus('closing');
+    if (isCancelled()) return;
     const canClose = await this.config.beforeClose?.();
-    if (this.#isAborted) return;
+    if (isCancelled()) return;
 
     const closed = canClose !== false && this.config.close?.(this) !== false;
-    if (this.#isAborted) return;
+    if (isCancelled()) return;
     if (!closed) {
-      // An in-flight close may finish after destroy(), but cannot restore state.
-      if (!this.#isInactive) {
-        runInAction(() => {
-          this.status = lastStatus;
-        });
-      }
+      if (!this.lifetime.isInactive) this.setStatus(lastStatus);
       return;
     }
 
     runInAction(() => {
-      this.status = 'closed';
-      if (!this.#isAborted) this.params = null;
+      if (!this.lifetime.isInactive) this.status = 'closed';
+      if (!isCancelled()) this.params = null;
     });
 
-    if (this.#isAborted) return;
+    if (isCancelled()) return;
     this.config.afterClose?.();
 
     return true;
   }
 
   destroy() {
-    this.#dispose();
+    this.lifetime.dispose();
   }
 
-  get #isAborted() {
-    return this.config.abortSignal?.aborted === true;
-  }
-
-  get #isInactive() {
-    return this.isDestroyed || this.#isAborted;
-  }
-
-  #dispose() {
-    this.isDestroyed = true;
-    this.unsubscribeAbort?.();
-    this.unsubscribeAbort = undefined;
-    this.disposer?.();
-    this.disposer = undefined;
-    this.updateDisposer?.();
-    this.updateDisposer = undefined;
+  private setStatus(status: VirtualRoute<TParams>['status']) {
     runInAction(() => {
-      this.status = 'unknown';
-      this.trx = undefined;
+      this.status = status;
     });
   }
 }

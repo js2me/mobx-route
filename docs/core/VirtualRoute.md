@@ -176,8 +176,9 @@ Interface: `VirtualRouteConfiguration<TParams>`.
 Aborting the signal destroys the route and stops its reactions. It does not run
 the `close()` lifecycle hooks or change the URL. If you need those hooks, call
 and await `close()` before aborting. Calling `destroy()` manually removes the
-abort listener. A `close()` already in progress can still finish after a manual
-`destroy()` unless the signal is also aborted.
+abort listener and cancels automatic closing. An explicit `close()` already in
+progress can still finish after a manual `destroy()` unless the signal is also
+aborted.
 
 ```ts
 const controller = new AbortController();

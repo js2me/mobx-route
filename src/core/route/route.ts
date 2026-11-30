@@ -15,6 +15,7 @@ import * as annotation from 'yummies/mobx';
 import { applyObservable, type ObservableAnnotationsArray } from 'yummies/mobx';
 import type { AnyObject, IsPartial, Maybe } from 'yummies/types';
 import { routeConfig } from '../config/index.js';
+import { RouteLifetime } from '../route-lifetime.js';
 import type {
   AnyRoute,
   CreatedUrlOutputParams,
@@ -44,8 +45,15 @@ const annotations: ObservableAnnotationsArray<Route<any, any, any, any>> = [
   ],
   [annotation.computedStruct, 'parsedPathData', 'params'],
   [annotation.observable, 'children'],
-  [annotation.observableRef, 'parent', 'status'],
+  [annotation.observableRef, 'parent', 'status', 'disposed'],
 ];
+
+type RouteStatus =
+  | 'opening'
+  | 'closed'
+  | 'open-rejected'
+  | 'open-confirmed'
+  | 'unknown';
 
 /**
  * Class for creating path based route.
@@ -58,9 +66,13 @@ export class Route<
   TOutputParams extends AnyObject = ParsedPathParams<TPath>,
   TQueryParams extends Record<string, any> = AnyObject,
 > {
-  private isDestroyed?: boolean;
-  private disposer?: VoidFunction;
-  private unsubscribeAbort?: VoidFunction;
+  private disposed = false;
+  private readonly lifetime = new RouteLifetime(() => {
+    runInAction(() => {
+      this.disposed = true;
+      this.status = 'unknown';
+    });
+  });
 
   protected history: History;
 
@@ -78,14 +90,7 @@ export class Route<
   private _compiler?: ReturnType<typeof compile>;
   private ignoreOpenByPathMatch = false;
   private isUpdate = false;
-  private updateDisposer?: VoidFunction;
-
-  protected status:
-    | 'opening'
-    | 'closed'
-    | 'open-rejected'
-    | 'open-confirmed'
-    | 'unknown';
+  protected status: RouteStatus;
 
   meta?: AnyObject;
 
@@ -137,42 +142,34 @@ export class Route<
 
     applyObservable(this, annotations);
 
-    const signal = config.abortSignal;
-    if (this.#isInactive) {
-      this.isDestroyed = true;
-    } else {
-      this.disposer = reaction(
-        () => this.isConfigPathMatched,
-        this.checkPathMatch,
-        {
-          fireImmediately: true,
-        },
-      );
-      this.updateDisposer = reaction(
-        () => {
-          if (this.status !== 'open-confirmed') return undefined;
-          return [this.parsedPathData, this.query.data] as const;
-        },
-        (value, prevValue) => {
-          if (prevValue === undefined) return;
-          if (value === undefined) return;
-          if (!this.parsedPathData) return;
-          this.config.afterUpdate?.(this.parsedPathData, this);
-        },
-        {
-          fireImmediately: false,
-          equals: annotation.comparer.structural,
-        },
-      );
-      if (this.#isInactive) {
-        this.#dispose();
-      } else if (signal) {
-        const onAbort = () => this.destroy();
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.unsubscribeAbort = () =>
-          signal.removeEventListener('abort', onAbort);
-      }
-    }
+    this.lifetime.initialize(
+      config.abortSignal,
+      () => this.destroy(),
+      () => {
+        if (this.lifetime.isInactive) return;
+
+        this.lifetime.add(
+          reaction(() => this.isConfigPathMatched, this.checkPathMatch, {
+            fireImmediately: true,
+          }),
+        );
+        if (this.lifetime.isInactive) return;
+
+        this.lifetime.add(
+          reaction(
+            () => {
+              if (this.status !== 'open-confirmed') return undefined;
+              return [this.parsedPathData, this.query.data] as const;
+            },
+            (value, prevValue) => {
+              if (prevValue === undefined || value === undefined) return;
+              this.#notifyOpened('afterUpdate');
+            },
+            { equals: annotation.comparer.structural },
+          ),
+        );
+      },
+    );
   }
 
   protected get baseUrl() {
@@ -236,21 +233,17 @@ export class Route<
    * route looks closed for one tick and RouteViewGroup unmounts the page.
    */
   get isOpening() {
+    if (this.disposed || this.lifetime.isInactive) return false;
     if (this.status === 'opening') {
       return true;
     }
 
-    if (
-      this.isDestroyed ||
-      !this.isConfigPathMatched ||
-      this.params === null ||
-      this.status === 'open-confirmed' ||
-      this.status === 'open-rejected'
-    ) {
-      return false;
-    }
-
-    return this.status === 'closed' || this.status === 'unknown';
+    return (
+      (this.status === 'closed' || this.status === 'unknown') &&
+      this.isConfigPathMatched &&
+      this.params !== null &&
+      !this.lifetime.isInactive
+    );
   }
 
   /**
@@ -340,7 +333,8 @@ export class Route<
    */
   get isOpened() {
     if (
-      this.isDestroyed ||
+      this.disposed ||
+      this.lifetime.isInactive ||
       !this.isConfigPathMatched ||
       this.params === null ||
       this.status !== 'open-confirmed'
@@ -350,7 +344,9 @@ export class Route<
 
     return (
       // this.parsedPathData is defined because this.params !== null
-      !this.config.checkOpened || this.config.checkOpened(this.parsedPathData!)
+      (!this.config.checkOpened ||
+        this.config.checkOpened(this.parsedPathData!)) &&
+      !this.lifetime.isInactive
     );
   }
 
@@ -548,7 +544,7 @@ export class Route<
   ): Promise<void>;
 
   async open(...args: any[]) {
-    if (this.#isInactive) return;
+    if (this.lifetime.isInactive) return;
 
     const {
       replace,
@@ -580,6 +576,7 @@ export class Route<
       state: rawState ?? null,
       query,
     };
+    if (this.lifetime.isInactive) return;
 
     this.isUpdate = this.status === 'open-confirmed';
     this.ignoreOpenByPathMatch = true;
@@ -619,7 +616,7 @@ export class Route<
   ): Promise<void>;
 
   async update(...args: any[]) {
-    if (this.status !== 'open-confirmed') {
+    if (this.lifetime.isInactive || this.status !== 'open-confirmed') {
       return;
     }
 
@@ -659,15 +656,10 @@ export class Route<
   protected async confirmOpening(
     trx: NavigationTrx<TInputParams, TQueryParams>,
   ) {
-    if (this.#isInactive) return;
-
-    if (!this.isUpdate) {
-      runInAction(() => {
-        this.status = 'opening';
-      });
+    if (!this.isUpdate && this.status !== 'opening') {
+      this.#setStatus('opening');
     }
-
-    if (this.#isInactive) return;
+    if (this.lifetime.isInactive) return;
 
     let skipHistoryUpdate = !!trx.preferSkipHistoryUpdate;
 
@@ -677,13 +669,10 @@ export class Route<
 
     if (this.config.beforeOpen) {
       const feedback = await this.config.beforeOpen(trx);
-      if (this.#isInactive) return;
+      if (this.lifetime.isInactive) return;
 
       if (feedback === false) {
-        runInAction(() => {
-          this.status = 'open-rejected';
-        });
-
+        this.#setStatus('open-rejected');
         return;
       }
 
@@ -704,7 +693,7 @@ export class Route<
       }
     }
 
-    if (this.#isInactive) return;
+    if (this.lifetime.isInactive) return;
 
     if (!skipHistoryUpdate) {
       if (trx.replace) {
@@ -714,71 +703,72 @@ export class Route<
       }
     }
 
-    if (this.#isInactive) return;
+    return this.#commitOpening();
+  }
 
-    if (this.isConfigPathMatched) {
-      const wasAlreadyConfirmed = this.status === 'open-confirmed';
-      runInAction(() => {
-        this.status = 'open-confirmed';
-      });
+  protected confirmClosing() {
+    return this.#setStatus('closed');
+  }
 
-      if (this.#isInactive) return;
+  #setStatus(status: RouteStatus) {
+    if (this.lifetime.isInactive) return false;
+    runInAction(() => {
+      this.status = status;
+    });
+    // Observable writes can synchronously call code that destroys the route.
+    return !this.lifetime.isInactive;
+  }
 
-      if (this.isUpdate) {
-        this.isUpdate = false;
-        // afterUpdate handled by updateDisposer reaction
-      } else if (!wasAlreadyConfirmed) {
-        this.config.afterOpen?.(this.parsedPathData!, this);
-      }
+  #commitOpening(fromPathMatch = false) {
+    if (this.lifetime.isInactive) return;
+    if (!this.isConfigPathMatched) return true;
+
+    const wasAlreadyConfirmed = this.status === 'open-confirmed';
+    if (!this.#setStatus('open-confirmed')) return;
+
+    if (this.isUpdate) {
+      this.isUpdate = false;
+      // For an already-open route the query/path reaction handles updates.
+      if (fromPathMatch) this.#notifyOpened('afterUpdate');
+    } else if (!wasAlreadyConfirmed) {
+      this.#notifyOpened('afterOpen');
     }
 
     return true;
   }
 
-  protected confirmClosing() {
-    runInAction(() => {
-      this.status = 'closed';
-    });
-    return true;
+  #notifyOpened(hook: 'afterOpen' | 'afterUpdate') {
+    if (this.lifetime.isInactive) return;
+    const callback = this.config[hook];
+    if (!callback) return;
+    const pathData = this.parsedPathData;
+    if (pathData && !this.lifetime.isInactive) {
+      callback.call(this.config, pathData, this);
+    }
   }
 
   private firstPathMatchingRun = true;
 
-  private checkPathMatch = async (isPathMathched: boolean) => {
-    if (this.#isInactive) return;
+  private checkPathMatch = async (isPathMatched: boolean) => {
+    if (this.lifetime.isInactive) return;
 
     if (this.firstPathMatchingRun) {
       this.firstPathMatchingRun = false;
       // ignore first 'afterClose' callback call
-      if (!isPathMathched) {
+      if (!isPathMatched) {
         return;
       }
     }
 
-    if (isPathMathched) {
+    if (isPathMatched) {
       // after manual open call
       if (this.ignoreOpenByPathMatch) {
         this.ignoreOpenByPathMatch = false;
-        if (this.status === 'opening' && this.parsedPathData) {
-          runInAction(() => {
-            this.status = 'open-confirmed';
-          });
-          if (this.isUpdate) {
-            this.isUpdate = false;
-            this.config.afterUpdate?.(this.parsedPathData, this);
-          } else {
-            this.config.afterOpen?.(this.parsedPathData, this);
-          }
+        if (this.status === 'opening') {
+          this.#commitOpening(true);
         }
         // update() delegates to confirmOpening
         return;
-      }
-
-      // Set opening sync to avoid isOpened/isOpening flicker
-      if (this.status !== 'opening' && this.status !== 'open-confirmed') {
-        runInAction(() => {
-          this.status = 'opening';
-        });
       }
 
       // already confirmed
@@ -786,9 +776,14 @@ export class Route<
         return;
       }
 
+      // Set opening sync to avoid isOpened/isOpening flicker.
+      if (this.status !== 'opening' && !this.#setStatus('opening')) return;
+
+      const pathData = this.parsedPathData;
+      if (!pathData) return;
       const trx: NavigationTrx<TInputParams, TQueryParams> = {
-        url: `${this.parsedPathData!.path}${buildSearchString(this.query.data)}`,
-        params: this.parsedPathData!.params as TInputParams,
+        url: `${pathData.path}${buildSearchString(this.query.data)}`,
+        params: pathData.params as TInputParams,
         state: this.history.location.state,
         query: this.query.data as Partial<TQueryParams>,
         preferSkipHistoryUpdate: true,
@@ -800,7 +795,7 @@ export class Route<
 
       const isConfirmed = this.confirmClosing();
 
-      if (isConfirmed) {
+      if (isConfirmed && !this.lifetime.isInactive) {
         this.config.afterClose?.();
       }
     }
@@ -816,24 +811,7 @@ export class Route<
    * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#destroy)
    */
   destroy() {
-    this.#dispose();
-  }
-
-  get #isInactive() {
-    return this.isDestroyed || this.config.abortSignal?.aborted === true;
-  }
-
-  #dispose() {
-    this.isDestroyed = true;
-    this.unsubscribeAbort?.();
-    this.unsubscribeAbort = undefined;
-    this.disposer?.();
-    this.disposer = undefined;
-    this.updateDisposer?.();
-    this.updateDisposer = undefined;
-    runInAction(() => {
-      this.status = 'unknown';
-    });
+    this.lifetime.dispose();
   }
 }
 
