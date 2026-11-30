@@ -1197,6 +1197,29 @@ describe('route', () => {
     expect(route.isOpened).toBe(false);
   });
 
+  it.each([
+    'path',
+    'virtual',
+  ])('destroys a %s route even if an earlier listener stops abort propagation', async (kind) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    signal.addEventListener('abort', (event) =>
+      event.stopImmediatePropagation(),
+    );
+    const route =
+      kind === 'path'
+        ? createRoute('/test', { abortSignal: signal })
+        : createVirtualRoute({ abortSignal: signal });
+    await route.open();
+    const onClosed = vi.fn();
+    onTestFinished(when(() => !route.isOpened, onClosed));
+
+    controller.abort();
+
+    expect(route.isOpened).toBe(false);
+    expect(onClosed).toHaveBeenCalledOnce();
+  });
+
   it('removes the abort listener when a route is destroyed manually', () => {
     const controller = new AbortController();
     const add = vi.spyOn(controller.signal, 'addEventListener');

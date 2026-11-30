@@ -31,8 +31,13 @@ export class RouteLifetime {
             this.dispose();
           }
         };
-        signal.addEventListener('abort', onAbort, { once: true });
-        this.add(() => signal.removeEventListener('abort', onAbort));
+        // Preserve source-listener ordering, with a fallback if propagation is stopped.
+        const Signal = signal.constructor as typeof AbortSignal;
+        const fallback = Signal.any?.([signal]);
+        for (const source of fallback ? [signal, fallback] : [signal]) {
+          source.addEventListener('abort', onAbort, { once: true });
+          this.add(() => source.removeEventListener('abort', onAbort));
+        }
       }
       setup();
       ready = true;
