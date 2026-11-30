@@ -23,7 +23,7 @@ export class RouteLifetime {
     this.#signal = signal;
     let ready = false;
     try {
-      if (this.isAborted) {
+      if (signal?.aborted) {
         this.dispose();
       } else if (signal) {
         const onAbort = () => {
@@ -46,39 +46,30 @@ export class RouteLifetime {
       }
       setup();
       ready = true;
-    } catch (error) {
-      this.dispose();
-      throw error;
+    } finally {
+      if (!ready) this.dispose();
     }
   }
 
   trackReaction(kind: 'activation' | 'updates', dispose: VoidFunction) {
     // A fireImmediately reaction can destroy the route before returning its disposer.
-    if (this.isInactive) {
-      dispose();
-    } else if (kind === 'activation') {
-      this.#stopActivation = dispose;
-    } else {
-      this.#stopUpdates = dispose;
-    }
+    if (this.isInactive) return dispose();
+    if (kind === 'activation') this.#stopActivation = dispose;
+    else this.#stopUpdates = dispose;
   }
 
   dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
 
-    const removeAbortListeners = this.#removeAbortListeners;
-    const stopActivation = this.#stopActivation;
-    const stopUpdates = this.#stopUpdates;
-    this.#removeAbortListeners = undefined;
-    this.#stopActivation = undefined;
-    this.#stopUpdates = undefined;
-
     try {
-      removeAbortListeners?.();
-      stopActivation?.();
-      stopUpdates?.();
+      this.#removeAbortListeners?.();
+      this.#stopActivation?.();
+      this.#stopUpdates?.();
     } finally {
+      this.#removeAbortListeners = undefined;
+      this.#stopActivation = undefined;
+      this.#stopUpdates = undefined;
       this.onDispose();
     }
   }

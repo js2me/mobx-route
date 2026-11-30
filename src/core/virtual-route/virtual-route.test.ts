@@ -629,42 +629,18 @@ describe('VirtualRoute', () => {
     });
     await route.open();
     const onOpenedChange = vi.fn();
-    const unwatch = when(() => !route.isOpened, onOpenedChange);
+    onTestFinished(when(() => !route.isOpened, onOpenedChange));
 
-    try {
-      controller.abort();
-
-      expect(route.isOpened).toBe(false);
-      expect(onOpenedChange).toHaveBeenCalledOnce();
-      await route.open(undefined, { query: { modal: 'help' } });
-      await route.close();
-      expect(history.locationUrl).toBe('/');
-      expect(afterOpen).toHaveBeenCalledOnce();
-      expect(close).not.toHaveBeenCalled();
-      expect(afterClose).not.toHaveBeenCalled();
-    } finally {
-      unwatch();
-    }
-  });
-
-  it('removes the abort listener when a virtual route is destroyed manually', () => {
-    const controller = new AbortController();
-    const add = vi.spyOn(controller.signal, 'addEventListener');
-    const remove = vi.spyOn(controller.signal, 'removeEventListener');
-    const route = createVirtualRoute({ abortSignal: controller.signal });
-    const destroy = vi.spyOn(route, 'destroy');
-
-    route.destroy();
-
-    const listeners = add.mock.calls
-      .filter(([type]) => type === 'abort')
-      .map(([, listener]) => listener);
-    expect(listeners.length).toBeGreaterThan(0);
-    for (const listener of listeners) {
-      expect(remove).toHaveBeenCalledWith('abort', listener);
-    }
     controller.abort();
-    expect(destroy).toHaveBeenCalledTimes(1);
+
+    expect(route.isOpened).toBe(false);
+    expect(onOpenedChange).toHaveBeenCalledOnce();
+    await route.open(undefined, { query: { modal: 'help' } });
+    await route.close();
+    expect(history.locationUrl).toBe('/');
+    expect(afterOpen).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    expect(afterClose).not.toHaveBeenCalled();
   });
 
   it('skips initialization hooks when the signal is already aborted', async () => {
@@ -770,16 +746,12 @@ describe('VirtualRoute', () => {
       abortSignal: controller.signal,
       afterOpen,
     });
-    const unwatch = observe(route, 'params', () => controller.abort());
+    onTestFinished(observe(route, 'params', () => controller.abort()));
 
-    try {
-      await route.open({ id: '1' });
+    await route.open({ id: '1' });
 
-      expect(route.isOpened).toBe(false);
-      expect(afterOpen).not.toHaveBeenCalled();
-    } finally {
-      unwatch();
-    }
+    expect(route.isOpened).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
   });
 
   it('stays closed if a MobX status intercept aborts before the open commit', async () => {
@@ -808,25 +780,11 @@ describe('VirtualRoute', () => {
     expect(afterOpen).not.toHaveBeenCalled();
   });
 
-  it('lets an in-flight close finish after manual destruction', async () => {
-    const close = vi.fn();
-    const afterClose = vi.fn();
-    const route = createVirtualRoute({ close, afterClose });
-    await route.open();
-
-    const closing = route.close();
-    route.destroy();
-
-    await expect(closing).resolves.toBe(true);
-    expect(close).toHaveBeenCalledOnce();
-    expect(afterClose).toHaveBeenCalledOnce();
-    expect(route.isOpened).toBe(false);
-  });
-
   it.each([
     'automatic close',
+    'explicit close',
     'explicit close followed by abort',
-  ])('cancels a pending %s after manual destruction', async (kind) => {
+  ])('handles a pending %s after manual destruction', async (kind) => {
     const controller = new AbortController();
     const opened = observable.box(true);
     const pendingClose = Promise.withResolvers<void>();
@@ -847,14 +805,18 @@ describe('VirtualRoute', () => {
       : runInAction(() => opened.set(false));
     expect(beforeClose).toHaveBeenCalledOnce();
     route.destroy();
-    if (explicit) controller.abort();
+    if (kind === 'explicit close followed by abort') controller.abort();
     pendingClose.resolve();
 
-    await expect(closing ?? pendingClose.promise).resolves.toBeUndefined();
+    const completes = kind === 'explicit close';
+    await expect(closing ?? pendingClose.promise).resolves.toBe(
+      completes ? true : undefined,
+    );
     expect(route.isClosing).toBe(false);
-    expect(close).not.toHaveBeenCalled();
-    expect(afterClose).not.toHaveBeenCalled();
-    expect(history.location.pathname).toBe('/');
+    expect(route.isOpened).toBe(false);
+    expect(close).toHaveBeenCalledTimes(completes ? 1 : 0);
+    expect(afterClose).toHaveBeenCalledTimes(completes ? 1 : 0);
+    expect(history.location.pathname).toBe(completes ? '/other' : '/');
   });
 
   it.each([
@@ -900,19 +862,17 @@ describe('VirtualRoute', () => {
       afterClose,
     });
     await route.open({ id: '1' });
-    const unwatch = when(
-      () => route.params === null,
-      () => controller.abort(),
+    onTestFinished(
+      when(
+        () => route.params === null,
+        () => controller.abort(),
+      ),
     );
 
-    try {
-      await route.close();
+    await route.close();
 
-      expect(afterClose).not.toHaveBeenCalled();
-      expect(route.isOpened).toBe(false);
-    } finally {
-      unwatch();
-    }
+    expect(afterClose).not.toHaveBeenCalled();
+    expect(route.isOpened).toBe(false);
   });
 
   it.each([

@@ -40,22 +40,11 @@ jobs:
       - name: Run paired benchmarks and check for regressions
         shell: bash
         run: |
-          run_bench() {
-            pnpm --dir "$1" run profile:bench --no-file-parallelism --outputJson="$2"
-          }
-
-          results=()
-          for attempt in 1 2 3; do
-            base="$RUNNER_TEMP/benchmark-base-$attempt.json"
-            head="$RUNNER_TEMP/benchmark-head-$attempt.json"
-            if (( attempt % 2 )); then
-              run_bench "$RUNNER_TEMP/benchmark-base" "$base"
-              run_bench "$GITHUB_WORKSPACE" "$head"
-            else
-              run_bench "$GITHUB_WORKSPACE" "$head"
-              run_bench "$RUNNER_TEMP/benchmark-base" "$base"
-            fi
-            results+=("$base" "$head")
+          # Reverse the middle pair to reduce order bias.
+          for run in 1-base 1-head 2-head 2-base 3-base 3-head; do
+            dir="$GITHUB_WORKSPACE"
+            if [[ "$run" == *-base ]]; then dir="$RUNNER_TEMP/benchmark-base"; fi
+            pnpm --dir "$dir" run profile:bench --no-file-parallelism --outputJson="$RUNNER_TEMP/benchmark-$run.json"
           done
 
-          node scripts/check-benchmark.mjs --paired "${results[@]}"
+          node scripts/check-benchmark.mjs --paired "$RUNNER_TEMP"/benchmark-{1,2,3}-{base,head}.json

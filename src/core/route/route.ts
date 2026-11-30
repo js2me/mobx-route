@@ -45,15 +45,8 @@ const annotations: ObservableAnnotationsArray<Route<any, any, any, any>> = [
   ],
   [annotation.computedStruct, 'parsedPathData', 'params'],
   [annotation.observable, 'children'],
-  [annotation.observableRef, 'parent', 'status', 'disposed'],
+  [annotation.observableRef, 'parent', 'status', 'isDestroyed'],
 ];
-
-type RouteStatus =
-  | 'opening'
-  | 'closed'
-  | 'open-rejected'
-  | 'open-confirmed'
-  | 'unknown';
 
 /**
  * Class for creating path based route.
@@ -66,10 +59,10 @@ export class Route<
   TOutputParams extends AnyObject = ParsedPathParams<TPath>,
   TQueryParams extends Record<string, any> = AnyObject,
 > {
-  private disposed = false;
+  private isDestroyed = false;
   private readonly lifetime = new RouteLifetime(() => {
     runInAction(() => {
-      this.disposed = true;
+      this.isDestroyed = true;
       this.status = 'unknown';
     });
   });
@@ -90,7 +83,12 @@ export class Route<
   private _compiler?: ReturnType<typeof compile>;
   private ignoreOpenByPathMatch = false;
   private isUpdate = false;
-  protected status: RouteStatus;
+  protected status:
+    | 'opening'
+    | 'closed'
+    | 'open-rejected'
+    | 'open-confirmed'
+    | 'unknown';
 
   meta?: AnyObject;
 
@@ -164,8 +162,7 @@ export class Route<
               return [this.parsedPathData, this.query.data] as const;
             },
             (value, prevValue) => {
-              if (prevValue === undefined || value === undefined) return;
-              this.#notifyOpened('afterUpdate');
+              if (value && prevValue) this.#notifyOpened('afterUpdate');
             },
             { equals: annotation.comparer.structural },
           ),
@@ -235,16 +232,13 @@ export class Route<
    * route looks closed for one tick and RouteViewGroup unmounts the page.
    */
   get isOpening() {
-    if (this.disposed || this.lifetime.isInactive) return false;
-    if (this.status === 'opening') {
-      return true;
-    }
+    if (this.isDestroyed || this.lifetime.isInactive) return false;
+    if (this.status === 'opening') return true;
+    if (!this.isConfigPathMatched || this.params === null) return false;
 
     return (
-      (this.status === 'closed' || this.status === 'unknown') &&
-      this.isConfigPathMatched &&
-      this.params !== null &&
-      !this.lifetime.isInactive
+      !this.lifetime.isInactive &&
+      (this.status === 'closed' || this.status === 'unknown')
     );
   }
 
@@ -335,7 +329,7 @@ export class Route<
    */
   get isOpened() {
     if (
-      this.disposed ||
+      this.isDestroyed ||
       this.lifetime.isInactive ||
       !this.isConfigPathMatched ||
       this.params === null ||
@@ -344,12 +338,10 @@ export class Route<
       return false;
     }
 
-    return (
-      // this.parsedPathData is defined because this.params !== null
-      (!this.config.checkOpened ||
-        this.config.checkOpened(this.parsedPathData!)) &&
-      !this.lifetime.isInactive
-    );
+    // this.parsedPathData is defined because this.params !== null
+    const opened =
+      !this.config.checkOpened || this.config.checkOpened(this.parsedPathData!);
+    return opened && !this.lifetime.isInactive;
   }
 
   /**
@@ -705,38 +697,32 @@ export class Route<
       }
     }
 
-    return this.#commitOpening();
+    if (this.lifetime.isInactive) return;
+    if (this.isConfigPathMatched) {
+      const wasAlreadyConfirmed = this.status === 'open-confirmed';
+      if (!this.#setStatus('open-confirmed')) return;
+
+      if (this.isUpdate) {
+        this.isUpdate = false; // The update reaction calls afterUpdate.
+      } else if (!wasAlreadyConfirmed) {
+        this.#notifyOpened('afterOpen');
+      }
+    }
+
+    return true;
   }
 
   protected confirmClosing() {
     return this.#setStatus('closed');
   }
 
-  #setStatus(status: RouteStatus) {
+  #setStatus(status: Route<TPath>['status']) {
     if (this.lifetime.isInactive) return false;
     runInAction(() => {
       this.status = status;
     });
     // Observable writes can synchronously call code that destroys the route.
     return !this.lifetime.isInactive;
-  }
-
-  #commitOpening(fromPathMatch = false) {
-    if (this.lifetime.isInactive) return;
-    if (!this.isConfigPathMatched) return true;
-
-    const wasAlreadyConfirmed = this.status === 'open-confirmed';
-    if (!this.#setStatus('open-confirmed')) return;
-
-    if (this.isUpdate) {
-      this.isUpdate = false;
-      // For an already-open route the query/path reaction handles updates.
-      if (fromPathMatch) this.#notifyOpened('afterUpdate');
-    } else if (!wasAlreadyConfirmed) {
-      this.#notifyOpened('afterOpen');
-    }
-
-    return true;
   }
 
   #notifyOpened(hook: 'afterOpen' | 'afterUpdate') {
@@ -766,8 +752,14 @@ export class Route<
       // after manual open call
       if (this.ignoreOpenByPathMatch) {
         this.ignoreOpenByPathMatch = false;
-        if (this.status === 'opening') {
-          this.#commitOpening(true);
+        if (
+          this.status === 'opening' &&
+          this.parsedPathData &&
+          this.#setStatus('open-confirmed')
+        ) {
+          const hook = this.isUpdate ? 'afterUpdate' : 'afterOpen';
+          this.isUpdate = false;
+          this.#notifyOpened(hook);
         }
         // update() delegates to confirmOpening
         return;

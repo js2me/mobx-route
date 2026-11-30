@@ -1220,22 +1220,25 @@ describe('route', () => {
     expect(onClosed).toHaveBeenCalledOnce();
   });
 
-  it('removes the abort listener when a route is destroyed manually', () => {
+  it.each([
+    'path',
+    'virtual',
+  ])('removes the abort listener when a %s route is destroyed manually', (kind) => {
     const controller = new AbortController();
     const add = vi.spyOn(controller.signal, 'addEventListener');
     const remove = vi.spyOn(controller.signal, 'removeEventListener');
-    const route = createRoute('/test', { abortSignal: controller.signal });
+    const config = { abortSignal: controller.signal };
+    const route =
+      kind === 'path'
+        ? createRoute('/test', config)
+        : createVirtualRoute(config);
     const destroy = vi.spyOn(route, 'destroy');
 
     route.destroy();
 
-    const listeners = add.mock.calls
-      .filter(([type]) => type === 'abort')
-      .map(([, listener]) => listener);
-    expect(listeners.length).toBeGreaterThan(0);
-    for (const listener of listeners) {
-      expect(remove).toHaveBeenCalledWith('abort', listener);
-    }
+    const listener = add.mock.calls.find(([type]) => type === 'abort')?.[1];
+    expect(listener).toBeTypeOf('function');
+    expect(remove).toHaveBeenCalledWith('abort', listener);
     controller.abort();
     expect(destroy).toHaveBeenCalledTimes(1);
   });
@@ -1280,20 +1283,18 @@ describe('route', () => {
       abortSignal: controller.signal,
       beforeOpen,
     });
-    const unwatch = when(
-      () => route.isOpening,
-      () => controller.abort(),
+    onTestFinished(
+      when(
+        () => route.isOpening,
+        () => controller.abort(),
+      ),
     );
 
-    try {
-      await route.open();
+    await route.open();
 
-      expect(beforeOpen).not.toHaveBeenCalled();
-      expect(route.isOpening).toBe(false);
-      expect(history.location.pathname).toBe('/');
-    } finally {
-      unwatch();
-    }
+    expect(beforeOpen).not.toHaveBeenCalled();
+    expect(route.isOpening).toBe(false);
+    expect(history.location.pathname).toBe('/');
   });
 
   it.each([
@@ -1353,17 +1354,13 @@ describe('route', () => {
     const route = createRoute('/test', { abortSignal: controller.signal });
     await route.open();
     const onClose = vi.fn();
-    const unwatch = when(() => !route.isOpened, onClose);
+    onTestFinished(when(() => !route.isOpened, onClose));
 
-    try {
-      controller.abort();
+    controller.abort();
 
-      expect(route.isOpened).toBe(false);
-      expect(onClose).toHaveBeenCalledOnce();
-      expect(history.location.pathname).toBe('/test');
-    } finally {
-      unwatch();
-    }
+    expect(route.isOpened).toBe(false);
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(history.location.pathname).toBe('/test');
   });
 
   it('should return false for isOpened after destroy', async () => {

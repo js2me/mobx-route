@@ -67,8 +67,6 @@ export class VirtualRoute<
       () => {
         const hadChecker = this.readInitialState();
         applyObservable(this, annotations);
-        if (this.lifetime.isInactive) return;
-
         this.observingChecker = false;
         if (hadChecker) this.observeOpenChecker();
         if (this.lifetime.isInactive) return;
@@ -78,9 +76,8 @@ export class VirtualRoute<
           reaction(
             () => (this.status === 'opened' ? this.query.data : undefined),
             (value, prevValue) => {
-              if (value !== undefined && prevValue !== undefined) {
-                this.notifyOpened(true);
-              }
+              if (value === undefined || prevValue === undefined) return;
+              this.notifyOpened(true);
             },
             { equals: annotation.comparer.structural },
           ),
@@ -121,25 +118,16 @@ export class VirtualRoute<
   private onOuterOpenChanged(isOpened: boolean | undefined) {
     if (this.lifetime.isInactive) return;
     this.isOuterOpened = isOpened;
-    if (
-      this.lifetime.isInactive ||
-      this.skipAutoOpenClose ||
-      this.status === 'closing' ||
-      this.status === 'opening'
-    ) {
-      return;
-    }
+    if (this.lifetime.isInactive || this.skipAutoOpenClose) return;
 
-    if (isOpened && this.status !== 'opened') {
+    const { status } = this;
+    if (status === 'closing' || status === 'opening') return;
+    if (isOpened && status !== 'opened') {
       void this.confirmOpening({
         params: this.params,
         ...this.config.getAutoOpenParams?.(this),
       });
-    } else if (
-      !isOpened &&
-      this.status !== 'closed' &&
-      this.status !== 'unknown'
-    ) {
+    } else if (!isOpened && status !== 'closed' && status !== 'unknown') {
       void this.confirmClosing('automatic');
     }
   }
@@ -182,17 +170,16 @@ export class VirtualRoute<
   /**
    * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#open)
    */
-  open(
-    ...args: IsPartial<TParams> extends true
+  async open(
+    ...[params, extra]: IsPartial<TParams> extends true
       ? [
           params?: Maybe<TParams>,
           extraParams?: VirtualOpenExtraParams<TQueryParams>,
         ]
       : [params: TParams, extraParams?: VirtualOpenExtraParams<TQueryParams>]
-  ): Promise<void>;
-  async open(...args: any[]) {
+  ): Promise<void> {
     return this.runManualTransition(() =>
-      this.confirmOpening({ params: args[0] ?? null, extra: args[1] }),
+      this.confirmOpening({ params: params ?? null, extra }),
     );
   }
 
@@ -238,13 +225,12 @@ export class VirtualRoute<
 
   private notifyOpened(isUpdate: boolean) {
     if (this.lifetime.isInactive) return;
-    const hook = isUpdate ? this.config.afterUpdate : this.config.afterOpen;
-    hook?.call(this.config, this.params, this);
+    this.config[isUpdate ? 'afterUpdate' : 'afterOpen']?.(this.params, this);
   }
 
   private async confirmClosing(mode: 'manual' | 'automatic') {
-    if (this.status === 'closed') return true;
     const lastStatus = this.status;
+    if (lastStatus === 'closed') return true;
 
     // An explicit close that has already started may finish after manual disposal.
     const canFinish = () =>
