@@ -534,6 +534,7 @@ describe('route', () => {
         beforeOpenFn(...args);
       },
     });
+    onTestFinished(() => route.destroy());
 
     expect(history.location.pathname).toBe('/');
 
@@ -564,6 +565,7 @@ describe('route', () => {
         return false;
       },
     });
+    onTestFinished(() => route.destroy());
 
     expect(history.location.pathname).toBe('/');
 
@@ -577,9 +579,7 @@ describe('route', () => {
     expect(history.location.pathname).toBe('/foo');
   });
 
-  it('beforeOpen should be able to redirect to another route', async ({
-    signal,
-  }) => {
+  it('beforeOpen should be able to redirect to another route', async () => {
     vi.useFakeTimers();
 
     const beforeOpenCall = vi.fn();
@@ -593,7 +593,10 @@ describe('route', () => {
           replace: true,
         };
       },
-      abortSignal: signal,
+    });
+    onTestFinished(() => {
+      route.destroy();
+      vi.useRealTimers();
     });
 
     expect(history.location.pathname).toBe('/');
@@ -609,8 +612,6 @@ describe('route', () => {
     expect(route.isOpened).toBe(false);
 
     expect(history.location.pathname).toBe('/baz');
-
-    vi.useRealTimers();
 
     expect(beforeOpenCall).toBeCalledTimes(1);
   });
@@ -2200,8 +2201,8 @@ describe('route', () => {
           };
         }
       },
-      abortSignal: AbortSignal.timeout(5000),
     });
+    onTestFinished(() => dashboardRoute.destroy());
 
     history.push('/dashboard');
 
