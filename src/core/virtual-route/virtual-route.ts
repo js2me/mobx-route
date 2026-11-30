@@ -49,6 +49,8 @@ export class VirtualRoute<
     | 'unknown' = 'unknown';
 
   private openChecker: Maybe<VirtualRouteConfiguration<TParams>['checkOpened']>;
+  // Undefined until the initial route state is observable.
+  private observingChecker?: boolean;
 
   private skipAutoOpenClose = false;
 
@@ -63,21 +65,16 @@ export class VirtualRoute<
       config.abortSignal,
       () => this.destroy(),
       () => {
-        this.readInitialState();
+        const hadChecker = this.readInitialState();
         applyObservable(this, annotations);
         if (this.lifetime.isInactive) return;
 
-        this.lifetime.add(
-          reaction(
-            () =>
-              this.lifetime.isInactive ? undefined : this.openChecker?.(this),
-            action((isOpened) => this.onOuterOpenChanged(isOpened)),
-            { fireImmediately: true },
-          ),
-        );
+        this.observingChecker = false;
+        if (hadChecker) this.observeOpenChecker();
         if (this.lifetime.isInactive) return;
 
-        this.lifetime.add(
+        this.lifetime.trackReaction(
+          'updates',
           reaction(
             () => (this.status === 'opened' ? this.query.data : undefined),
             (value, prevValue) => {
@@ -99,11 +96,26 @@ export class VirtualRoute<
     if (this.lifetime.isInactive) return;
     this.params = params;
 
-    this.openChecker = this.config.checkOpened;
+    const checker = this.config.checkOpened;
+    this.openChecker = checker;
     const isOpened = this.openChecker?.(this);
     if (this.lifetime.isInactive) return;
     this.isOuterOpened = isOpened;
     this.status = isOpened ? 'opened' : 'unknown';
+    return !!checker;
+  }
+
+  private observeOpenChecker() {
+    if (this.observingChecker !== false || this.lifetime.isInactive) return;
+    this.observingChecker = true;
+    this.lifetime.trackReaction(
+      'activation',
+      reaction(
+        () => (this.lifetime.isInactive ? undefined : this.openChecker?.(this)),
+        (isOpened) => this.onOuterOpenChanged(isOpened),
+        { fireImmediately: true },
+      ),
+    );
   }
 
   private onOuterOpenChanged(isOpened: boolean | undefined) {
@@ -164,6 +176,7 @@ export class VirtualRoute<
     openChecker: Maybe<VirtualRouteConfiguration<TParams>['checkOpened']>,
   ) {
     this.openChecker = openChecker;
+    if (openChecker) this.observeOpenChecker();
   }
 
   /**

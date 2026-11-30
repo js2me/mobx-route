@@ -1136,6 +1136,48 @@ describe('VirtualRoute', () => {
     expect(checkOpenedFn).toBeCalledTimes(2);
   });
 
+  it('applies a checker added after creation, then handles replacement and removal', async ({
+    signal,
+  }) => {
+    const route = createVirtualRoute({ abortSignal: signal });
+    await route.open();
+
+    const first = observable.box(false);
+    route.setOpenChecker(() => first.get());
+    expect(route.isClosing).toBe(true);
+    await when(() => !route.isClosing, { signal });
+    expect(route.isOpened).toBe(false);
+
+    const replacement = vi.fn(() => true);
+    route.setOpenChecker(replacement);
+    await when(() => route.isOpened, { signal });
+    expect(replacement).toHaveBeenCalledOnce();
+    expect(getObserverTree(first).observers).toBeUndefined();
+
+    route.setOpenChecker(undefined);
+    expect(route.isOuterOpened).toBeUndefined();
+    expect(route.isClosing).toBe(true);
+    await when(() => !route.isClosing, { signal });
+    expect(route.isOpened).toBe(false);
+  });
+
+  it('disposes the checker when its first evaluation aborts', () => {
+    const controller = new AbortController();
+    const opened = observable.box(true);
+    const checkOpened = vi.fn(() => {
+      const result = opened.get();
+      controller.abort();
+      return result;
+    });
+    const route = createVirtualRoute({ abortSignal: controller.signal });
+
+    route.setOpenChecker(checkOpened);
+
+    expect(checkOpened).toHaveBeenCalledOnce();
+    expect(route.isOpened).toBe(false);
+    expect(getObserverTree(opened).observers).toBeUndefined();
+  });
+
   it('count of checkOpened function calls due to isOpened getter usage', async () => {
     vi.useFakeTimers();
 

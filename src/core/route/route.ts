@@ -148,14 +148,16 @@ export class Route<
       () => {
         if (this.lifetime.isInactive) return;
 
-        this.lifetime.add(
+        this.lifetime.trackReaction(
+          'activation',
           reaction(() => this.isConfigPathMatched, this.checkPathMatch, {
             fireImmediately: true,
           }),
         );
         if (this.lifetime.isInactive) return;
 
-        this.lifetime.add(
+        this.lifetime.trackReaction(
+          'updates',
           reaction(
             () => {
               if (this.status !== 'open-confirmed') return undefined;

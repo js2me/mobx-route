@@ -1,6 +1,9 @@
 export class RouteLifetime {
   #signal?: AbortSignal;
-  #disposers: VoidFunction[] | undefined = [];
+  #disposed = false;
+  #removeAbortListeners?: VoidFunction;
+  #stopActivation?: VoidFunction;
+  #stopUpdates?: VoidFunction;
 
   constructor(private readonly onDispose: VoidFunction) {}
 
@@ -9,7 +12,7 @@ export class RouteLifetime {
   }
 
   get isInactive() {
-    return !this.#disposers || this.isAborted;
+    return this.#disposed || this.isAborted;
   }
 
   initialize(
@@ -34,10 +37,12 @@ export class RouteLifetime {
         // Preserve source-listener ordering, with a fallback if propagation is stopped.
         const Signal = signal.constructor as typeof AbortSignal;
         const fallback = Signal.any?.([signal]);
-        for (const source of fallback ? [signal, fallback] : [signal]) {
-          source.addEventListener('abort', onAbort, { once: true });
-          this.add(() => source.removeEventListener('abort', onAbort));
-        }
+        this.#removeAbortListeners = () => {
+          signal.removeEventListener('abort', onAbort);
+          fallback?.removeEventListener('abort', onAbort);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        fallback?.addEventListener('abort', onAbort, { once: true });
       }
       setup();
       ready = true;
@@ -47,21 +52,32 @@ export class RouteLifetime {
     }
   }
 
-  add(disposer: VoidFunction) {
+  trackReaction(kind: 'activation' | 'updates', dispose: VoidFunction) {
     // A fireImmediately reaction can destroy the route before returning its disposer.
-    if (this.#disposers && !this.isAborted) {
-      this.#disposers.push(disposer);
+    if (this.isInactive) {
+      dispose();
+    } else if (kind === 'activation') {
+      this.#stopActivation = dispose;
     } else {
-      disposer();
+      this.#stopUpdates = dispose;
     }
   }
 
   dispose() {
-    const disposers = this.#disposers;
-    if (!disposers) return;
-    this.#disposers = undefined;
+    if (this.#disposed) return;
+    this.#disposed = true;
+
+    const removeAbortListeners = this.#removeAbortListeners;
+    const stopActivation = this.#stopActivation;
+    const stopUpdates = this.#stopUpdates;
+    this.#removeAbortListeners = undefined;
+    this.#stopActivation = undefined;
+    this.#stopUpdates = undefined;
+
     try {
-      for (const dispose of disposers) dispose();
+      removeAbortListeners?.();
+      stopActivation?.();
+      stopUpdates?.();
     } finally {
       this.onDispose();
     }
