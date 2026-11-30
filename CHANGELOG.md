@@ -1,5 +1,11 @@
 # mobx-route
 
+## 2.2.1
+
+### Patch Changes
+
+- [#65](https://github.com/js2me/mobx-route/pull/65) [`fcd6629`](https://github.com/js2me/mobx-route/commit/fcd662944e8fca0946e20799eabba6922e61cc5e) Thanks [@js2me](https://github.com/js2me)! - Aborting the signal destroys path and virtual routes without changing the URL or running further lifecycle hooks, including when the signal is aborted during route creation. Destroying a route manually removes its abort listener and cancels automatic closing. An explicit virtual route `close()` already in progress can still finish after manual destruction unless the signal is also aborted.
+
 ## 2.2.0
 
 ### Minor Changes
