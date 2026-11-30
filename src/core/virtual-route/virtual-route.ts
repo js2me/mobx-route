@@ -19,6 +19,7 @@ const annotations: ObservableAnnotationsArray<VirtualRoute<any>> = [
   [annotation.computed, 'isOpened', 'isOpening', 'isClosing'],
   [action, 'setOpenChecker', 'open', 'close', 'destroy'],
 ];
+const openingHooks = ['beforeOpen', 'open'] as const;
 
 /**
  * Class for creating routes with custom activation logic
@@ -31,7 +32,9 @@ export class VirtualRoute<
 > implements AbstractVirtualRoute<TParams, TQueryParams>
 {
   private readonly lifetime = new RouteLifetime(() => {
-    this.setStatus('unknown');
+    runInAction(() => {
+      this.status = 'unknown';
+    });
   });
 
   query: IQueryParams;
@@ -47,7 +50,7 @@ export class VirtualRoute<
 
   private openChecker: Maybe<VirtualRouteConfiguration<TParams>['checkOpened']>;
 
-  private manualTransitions = 0;
+  private skipAutoOpenClose = false;
 
   /**
    * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isouteropened)
@@ -108,7 +111,7 @@ export class VirtualRoute<
     this.isOuterOpened = isOpened;
     if (
       this.lifetime.isInactive ||
-      this.manualTransitions ||
+      this.skipAutoOpenClose ||
       this.status === 'closing' ||
       this.status === 'opening'
     ) {
@@ -189,40 +192,34 @@ export class VirtualRoute<
 
   private async runManualTransition<T>(run: () => Promise<T>) {
     if (this.lifetime.isInactive) return;
-    this.manualTransitions++;
+    this.skipAutoOpenClose = true;
     try {
       return await run();
     } finally {
-      this.manualTransitions--;
+      this.skipAutoOpenClose = false;
     }
   }
 
-  private async confirmOpening(trx: VirtualRouteTrx) {
-    if (this.lifetime.isInactive) return;
+  private async confirmOpening({ params, extra }: VirtualRouteTrx) {
     const isUpdate = this.status === 'opened';
-    this.setStatus('opening');
-    if (this.lifetime.isInactive) return;
-    const canOpen = await this.config.beforeOpen?.(trx.params, this);
-    if (this.lifetime.isInactive) return;
+    if (!this.transitionTo('opening')) return;
 
-    const opened =
-      canOpen !== false &&
-      (await this.config.open?.(trx.params, this)) !== false;
-    if (this.lifetime.isInactive) return;
-    if (!opened) {
-      this.setStatus('open-rejected');
-      return;
-    }
-
-    runInAction(() => {
-      if (trx.extra?.query) {
-        this.query.update(trx.extra.query, trx.extra.replace);
+    for (const hook of openingHooks) {
+      if ((await this.config[hook]?.(params, this)) === false) {
+        this.transitionTo('open-rejected');
+        return;
       }
       if (this.lifetime.isInactive) return;
-      this.params = trx.params;
+    }
+
+    // Query writes and MobX observers can destroy the route synchronously.
+    runInAction(() => {
+      if (extra?.query) {
+        this.query.update(extra.query, extra.replace);
+      }
       if (this.lifetime.isInactive) return;
-      this.status = 'opened';
-      this.notifyOpened(isUpdate);
+      this.params = params;
+      if (this.transitionTo('opened')) this.notifyOpened(isUpdate);
     });
   }
 
@@ -237,26 +234,24 @@ export class VirtualRoute<
     const lastStatus = this.status;
 
     // An explicit close that has already started may finish after manual disposal.
-    const isCancelled = () =>
-      mode === 'manual' ? this.lifetime.isAborted : this.lifetime.isInactive;
-    this.setStatus('closing');
-    if (isCancelled()) return;
-    const canClose = await this.config.beforeClose?.();
-    if (isCancelled()) return;
+    const canFinish = () =>
+      !this.lifetime.isAborted &&
+      (mode === 'manual' || !this.lifetime.isInactive);
+    this.transitionTo('closing');
 
-    const closed = canClose !== false && this.config.close?.(this) !== false;
-    if (isCancelled()) return;
-    if (!closed) {
-      if (!this.lifetime.isInactive) this.setStatus(lastStatus);
+    const approved =
+      canFinish() && (await this.config.beforeClose?.()) !== false;
+    if (!approved || !canFinish() || this.config.close?.(this) === false) {
+      this.transitionTo(lastStatus);
       return;
     }
 
     runInAction(() => {
       if (!this.lifetime.isInactive) this.status = 'closed';
-      if (!isCancelled()) this.params = null;
+      if (canFinish()) this.params = null;
     });
 
-    if (isCancelled()) return;
+    if (!canFinish()) return;
     this.config.afterClose?.();
 
     return true;
@@ -266,10 +261,12 @@ export class VirtualRoute<
     this.lifetime.dispose();
   }
 
-  private setStatus(status: VirtualRoute<TParams>['status']) {
+  private transitionTo(status: VirtualRoute<TParams>['status']) {
+    if (this.lifetime.isInactive) return false;
     runInAction(() => {
       this.status = status;
     });
+    return !this.lifetime.isInactive;
   }
 }
 
