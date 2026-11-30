@@ -1,4 +1,4 @@
-import { reaction, runInAction } from 'mobx';
+import { createAtom, makeObservable, reaction, runInAction } from 'mobx';
 import {
   buildSearchString,
   type History,
@@ -12,7 +12,6 @@ import {
   type TokenData,
 } from 'path-to-regexp';
 import * as annotation from 'yummies/mobx';
-import { applyObservable, type ObservableAnnotationsArray } from 'yummies/mobx';
 import type { AnyObject, IsPartial, Maybe } from 'yummies/types';
 import { routeConfig } from '../config/index.js';
 import { RouteLifetime } from '../route-lifetime.js';
@@ -30,23 +29,22 @@ import type {
 
 declare const process: { env: { NODE_ENV?: string } };
 
-const annotations: ObservableAnnotationsArray<Route<any, any, any, any>> = [
-  [
-    annotation.computed,
-    'isConfigPathMatched',
-    'isPathMatched',
-    'isOpened',
-    'isOpening',
-    'path',
-    'absolutePath',
-    'hasOpenedChildren',
-    'isAbleToMergeQuery',
-    'baseUrl',
-  ],
-  [annotation.computedStruct, 'parsedPathData', 'params'],
-  [annotation.observable, 'children'],
-  [annotation.observableRef, 'parent', 'status', 'isDestroyed'],
-];
+const annotations = {
+  isConfigPathMatched: annotation.computed,
+  isPathMatched: annotation.computed,
+  isOpened: annotation.computed,
+  isOpening: annotation.computed,
+  path: annotation.computed,
+  absolutePath: annotation.computed,
+  hasOpenedChildren: annotation.computed,
+  isAbleToMergeQuery: annotation.computed,
+  baseUrl: annotation.computed,
+  parsedPathData: annotation.computedStruct,
+  params: annotation.computedStruct,
+  children: annotation.observable,
+  parent: annotation.observableRef,
+  status: annotation.observableRef,
+};
 
 /**
  * Class for creating path based route.
@@ -59,11 +57,12 @@ export class Route<
   TOutputParams extends AnyObject = ParsedPathParams<TPath>,
   TQueryParams extends Record<string, any> = AnyObject,
 > {
-  private isDestroyed = false;
+  #disposal?: ReturnType<typeof createAtom>;
   private readonly lifetime = new RouteLifetime(() => {
+    if (this.status === 'unknown' && !this.#disposal) return;
     runInAction(() => {
-      this.isDestroyed = true;
       this.status = 'unknown';
+      this.#disposal?.reportChanged();
     });
   });
 
@@ -138,7 +137,7 @@ export class Route<
     this.status = 'unknown';
     this.parent = config.parent ?? null;
 
-    applyObservable(this, annotations);
+    makeObservable(this, annotations);
 
     this.lifetime.initialize(
       config.abortSignal,
@@ -232,13 +231,12 @@ export class Route<
    * route looks closed for one tick and RouteViewGroup unmounts the page.
    */
   get isOpening() {
-    if (this.isDestroyed || this.lifetime.isInactive) return false;
-    if (this.status === 'opening') return true;
+    if (this.lifetime.isInactive) return false;
+    if (this.status === 'opening') return this.#observeOpenState(true);
     if (!this.isConfigPathMatched || this.params === null) return false;
 
-    return (
-      !this.lifetime.isInactive &&
-      (this.status === 'closed' || this.status === 'unknown')
+    return this.#observeOpenState(
+      this.status === 'closed' || this.status === 'unknown',
     );
   }
 
@@ -329,7 +327,6 @@ export class Route<
    */
   get isOpened() {
     if (
-      this.isDestroyed ||
       this.lifetime.isInactive ||
       !this.isConfigPathMatched ||
       this.params === null ||
@@ -341,7 +338,15 @@ export class Route<
     // this.parsedPathData is defined because this.params !== null
     const opened =
       !this.config.checkOpened || this.config.checkOpened(this.parsedPathData!);
-    return opened && !this.lifetime.isInactive;
+    return this.#observeOpenState(opened);
+  }
+
+  #observeOpenState(open: boolean) {
+    if (!open || this.lifetime.isInactive) return false;
+    // Disposal can change the computed state without changing the route status.
+    this.#disposal ??= createAtom('Route disposal');
+    this.#disposal.reportObserved();
+    return true;
   }
 
   /**
