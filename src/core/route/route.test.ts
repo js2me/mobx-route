@@ -1195,7 +1195,7 @@ describe('route', () => {
     expect(route.isOpened).toBe(false);
   });
 
-  it('снимает обработчик abort при ручном уничтожении маршрута', () => {
+  it('removes the abort listener when a route is destroyed manually', () => {
     const controller = new AbortController();
     const add = vi.spyOn(controller.signal, 'addEventListener');
     const remove = vi.spyOn(controller.signal, 'removeEventListener');
@@ -1215,7 +1215,7 @@ describe('route', () => {
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
-  it('уничтожает маршрут, если сигнал отменили при первом открытии', async () => {
+  it('destroys the route if the signal is aborted during its initial open', async () => {
     history.replace('/test', null);
     const controller = new AbortController();
     const afterOpen = vi.fn(() => controller.abort());
@@ -1232,7 +1232,51 @@ describe('route', () => {
     expect(afterOpen).toHaveBeenCalledOnce();
   });
 
-  it('снимает признак открытого маршрута при отмене сигнала без навигации', async () => {
+  it('does not call beforeOpen if an opening observer aborts the route', async () => {
+    const controller = new AbortController();
+    const beforeOpen = vi.fn();
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      beforeOpen,
+    });
+    const unwatch = when(
+      () => route.isOpening,
+      () => controller.abort(),
+    );
+
+    try {
+      await route.open();
+
+      expect(beforeOpen).not.toHaveBeenCalled();
+      expect(route.isOpening).toBe(false);
+      expect(history.location.pathname).toBe('/');
+    } finally {
+      unwatch();
+    }
+  });
+
+  it('does not navigate if aborted while beforeOpen is pending', async () => {
+    const controller = new AbortController();
+    const beforeOpen = Promise.withResolvers<void>();
+    const afterOpen = vi.fn();
+    const route = createRoute('/test', {
+      abortSignal: controller.signal,
+      beforeOpen: () => beforeOpen.promise,
+      afterOpen,
+    });
+
+    const opening = route.open();
+    expect(route.isOpening).toBe(true);
+    controller.abort();
+    beforeOpen.resolve();
+    await opening;
+
+    expect(history.location.pathname).toBe('/');
+    expect(route.isOpening).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
+  });
+
+  it('marks an open route as closed on abort without navigating', async () => {
     const controller = new AbortController();
     const route = createRoute('/test', { abortSignal: controller.signal });
     await route.open();

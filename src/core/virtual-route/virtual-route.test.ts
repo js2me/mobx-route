@@ -608,7 +608,7 @@ describe('VirtualRoute', () => {
     expect(route.isClosing).toBe(false);
   });
 
-  it('уничтожает открытый маршрут при отмене сигнала без изменения URL', async () => {
+  it('destroys an open route on abort without changing the URL', async () => {
     const controller = new AbortController();
     const afterOpen = vi.fn();
     const close = vi.fn(() => history.replace('/other', null));
@@ -639,7 +639,7 @@ describe('VirtualRoute', () => {
     }
   });
 
-  it('снимает обработчик abort при ручном уничтожении виртуального маршрута', () => {
+  it('removes the abort listener when a virtual route is destroyed manually', () => {
     const controller = new AbortController();
     const add = vi.spyOn(controller.signal, 'addEventListener');
     const remove = vi.spyOn(controller.signal, 'removeEventListener');
@@ -659,7 +659,7 @@ describe('VirtualRoute', () => {
     expect(destroy).toHaveBeenCalledTimes(1);
   });
 
-  it('не запускает хуки, если сигнал отменён до создания маршрута', async () => {
+  it('skips initialization hooks when the signal is already aborted', async () => {
     const initialParams = vi.fn(() => null);
     const checkOpened = vi.fn(() => true);
     const afterOpen = vi.fn();
@@ -677,7 +677,7 @@ describe('VirtualRoute', () => {
     expect(afterOpen).not.toHaveBeenCalled();
   });
 
-  it('уничтожает маршрут, если сигнал отменили в afterOpen конструктора', () => {
+  it('destroys the route if the initial afterOpen hook aborts the signal', () => {
     const controller = new AbortController();
     const afterOpen = vi.fn(() => controller.abort());
     const route = createVirtualRoute({
@@ -690,7 +690,27 @@ describe('VirtualRoute', () => {
     expect(route.isOpened).toBe(false);
   });
 
-  it('не меняет URL, если сигнал отменили во время открытия', async () => {
+  it('skips auto-open params if the initial reaction aborts the signal', () => {
+    const controller = new AbortController();
+    const checkOpened = vi
+      .fn(() => {
+        controller.abort();
+        return true;
+      })
+      .mockReturnValueOnce(false);
+    const getAutoOpenParams = vi.fn();
+    const route = createVirtualRoute({
+      abortSignal: controller.signal,
+      checkOpened,
+      getAutoOpenParams,
+    });
+
+    expect(checkOpened).toHaveBeenCalledTimes(2);
+    expect(getAutoOpenParams).not.toHaveBeenCalled();
+    expect(route.isOpened).toBe(false);
+  });
+
+  it('does not change the URL if the signal is aborted during opening', async () => {
     const controller = new AbortController();
     const open = vi.fn(() => controller.abort());
     const afterOpen = vi.fn();
@@ -708,7 +728,7 @@ describe('VirtualRoute', () => {
     expect(afterOpen).not.toHaveBeenCalled();
   });
 
-  it('завершает начатое закрытие при ручном уничтожении маршрута', async () => {
+  it('lets an in-flight close finish after manual destruction', async () => {
     const close = vi.fn();
     const afterClose = vi.fn();
     const route = createVirtualRoute({ close, afterClose });
@@ -723,7 +743,65 @@ describe('VirtualRoute', () => {
     expect(route.isOpened).toBe(false);
   });
 
-  it('прерывает закрытие, если сигнал отменили в beforeClose', async () => {
+  it.each([
+    'beforeClose',
+    'close',
+  ] as const)('does not restore opening after destroy when %s vetoes closing', async (vetoHook) => {
+    const pendingOpen = Promise.withResolvers<void>();
+    const pendingClose = Promise.withResolvers<void>();
+    const close = vi.fn(() => (vetoHook === 'close' ? false : undefined));
+    const afterClose = vi.fn();
+    const route = createVirtualRoute({
+      beforeOpen: () => pendingOpen.promise,
+      beforeClose: async () => {
+        await pendingClose.promise;
+        if (vetoHook === 'beforeClose') return false;
+      },
+      close,
+      afterClose,
+    });
+
+    const opening = route.open();
+    expect(route.isOpening).toBe(true);
+    const closing = route.close();
+    expect(route.isClosing).toBe(true);
+    route.destroy();
+    pendingClose.resolve();
+    await expect(closing).resolves.toBeUndefined();
+    pendingOpen.resolve();
+    await opening;
+
+    expect(route.isOpening).toBe(false);
+    expect(route.isClosing).toBe(false);
+    expect(route.isOpened).toBe(false);
+    expect(close).toHaveBeenCalledTimes(vetoHook === 'close' ? 1 : 0);
+    expect(afterClose).not.toHaveBeenCalled();
+  });
+
+  it('skips afterClose if an observer aborts while closing is committed', async () => {
+    const controller = new AbortController();
+    const afterClose = vi.fn();
+    const route = createVirtualRoute<{ id: string }>({
+      abortSignal: controller.signal,
+      afterClose,
+    });
+    await route.open({ id: '1' });
+    const unwatch = when(
+      () => route.params === null,
+      () => controller.abort(),
+    );
+
+    try {
+      await route.close();
+
+      expect(afterClose).not.toHaveBeenCalled();
+      expect(route.isOpened).toBe(false);
+    } finally {
+      unwatch();
+    }
+  });
+
+  it('interrupts closing if beforeClose aborts the signal', async () => {
     const controller = new AbortController();
     const close = vi.fn(() => history.replace('/other', null));
     const afterClose = vi.fn();

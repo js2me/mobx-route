@@ -659,13 +659,15 @@ export class Route<
   protected async confirmOpening(
     trx: NavigationTrx<TInputParams, TQueryParams>,
   ) {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.config.abortSignal?.aborted) return;
 
     if (!this.isUpdate) {
       runInAction(() => {
         this.status = 'opening';
       });
     }
+
+    if (this.isDestroyed) return;
 
     let skipHistoryUpdate = !!trx.preferSkipHistoryUpdate;
 
@@ -722,6 +724,8 @@ export class Route<
         this.status = 'open-confirmed';
       });
 
+      if (this.isDestroyed) return;
+
       if (this.isUpdate) {
         this.isUpdate = false;
         // afterUpdate handled by updateDisposer reaction
@@ -743,6 +747,8 @@ export class Route<
   private firstPathMatchingRun = true;
 
   private checkPathMatch = async (isPathMathched: boolean) => {
+    if (this.isDestroyed || this.config.abortSignal?.aborted) return;
+
     if (this.firstPathMatchingRun) {
       this.firstPathMatchingRun = false;
       // ignore first 'afterClose' callback call

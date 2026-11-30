@@ -67,7 +67,10 @@ export class VirtualRoute<
       : (callFunction(config.initialParams, this) ?? null);
     this.openChecker = config.checkOpened;
     this.skipAutoOpenClose = false;
-    this.isOuterOpened = signal?.aborted ? undefined : this.openChecker?.(this);
+    this.isOuterOpened =
+      signal?.aborted || this.isDestroyed
+        ? undefined
+        : this.openChecker?.(this);
     this.status = this.isOuterOpened ? 'opened' : 'unknown';
 
     applyObservable(this, annotations);
@@ -80,6 +83,8 @@ export class VirtualRoute<
     this.disposer = reaction(
       () => this.openChecker?.(this),
       action((isOuterOpened) => {
+        if (signal?.aborted || this.isDestroyed) return;
+
         this.isOuterOpened = isOuterOpened;
 
         if (
@@ -278,19 +283,16 @@ export class VirtualRoute<
 
     const canClose = await this.config.beforeClose?.();
     if (this.config.abortSignal?.aborted) return;
-    if (canClose === false) {
-      runInAction(() => {
-        this.status = lastStatus;
-      });
-      return;
-    }
 
-    const closed = this.config.close?.(this);
+    const closed = canClose !== false && this.config.close?.(this) !== false;
     if (this.config.abortSignal?.aborted) return;
-    if (closed === false) {
-      runInAction(() => {
-        this.status = lastStatus;
-      });
+    if (!closed) {
+      // An in-flight close may finish after destroy(), but cannot restore state.
+      if (!this.isDestroyed) {
+        runInAction(() => {
+          this.status = lastStatus;
+        });
+      }
       return;
     }
 
@@ -299,6 +301,7 @@ export class VirtualRoute<
       this.params = null;
     });
 
+    if (this.config.abortSignal?.aborted) return;
     this.config.afterClose?.();
 
     return true;
