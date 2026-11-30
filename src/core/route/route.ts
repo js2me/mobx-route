@@ -154,7 +154,7 @@ export class Route<
             fireImmediately: true,
           }),
         );
-        if (this.lifetime.isInactive) return;
+        if (this.lifetime.isInactive || !config.afterUpdate) return;
 
         this.lifetime.trackReaction(
           'updates',

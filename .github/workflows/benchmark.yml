@@ -17,6 +17,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -28,13 +30,32 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Run benchmark
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          pnpm run profile:bench --outputJson=benchmark-results-1.json
-          pnpm run profile:bench --outputJson=benchmark-results-2.json
-          pnpm run profile:bench --outputJson=benchmark-results-3.json
+          git worktree add --detach "$RUNNER_TEMP/benchmark-base" "$BASE_SHA"
+          pnpm install --frozen-lockfile
+          pnpm --dir "$RUNNER_TEMP/benchmark-base" install --frozen-lockfile
 
-      - name: Check for regressions
-        run: node scripts/check-benchmark.mjs benchmark-baseline.json benchmark-results-1.json benchmark-results-2.json benchmark-results-3.json
+      - name: Run paired benchmarks and check for regressions
+        shell: bash
+        run: |
+          run_bench() {
+            pnpm --dir "$1" run profile:bench --no-file-parallelism --outputJson="$2"
+          }
+
+          results=()
+          for attempt in 1 2 3; do
+            base="$RUNNER_TEMP/benchmark-base-$attempt.json"
+            head="$RUNNER_TEMP/benchmark-head-$attempt.json"
+            if (( attempt % 2 )); then
+              run_bench "$RUNNER_TEMP/benchmark-base" "$base"
+              run_bench "$GITHUB_WORKSPACE" "$head"
+            else
+              run_bench "$GITHUB_WORKSPACE" "$head"
+              run_bench "$RUNNER_TEMP/benchmark-base" "$base"
+            fi
+            results+=("$base" "$head")
+          done
+
+          node scripts/check-benchmark.mjs --paired "${results[@]}"

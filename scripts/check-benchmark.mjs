@@ -1,31 +1,34 @@
 import { readFile } from 'node:fs/promises';
 
-const [, , baselinePath, ...currentPaths] = process.argv;
+const args = process.argv.slice(2);
+const paired = args[0] === '--paired';
+const paths = paired ? args.slice(1) : args;
 const regressionThreshold = 0.1;
 const minimumRegressionMs = 0.006;
 
-if (!baselinePath || currentPaths.length === 0) {
+if (paths.length < 2 || (paired && paths.length % 2 !== 0)) {
   console.error(
-    'Usage: node scripts/check-benchmark.mjs <baseline> <current> [...current]',
+    'Usage: node scripts/check-benchmark.mjs [--paired] <baseline> <current> [...results]',
   );
   process.exit(1);
 }
 
-const [baseline, ...currentRuns] = await Promise.all([
-  readFile(baselinePath, 'utf8').then(JSON.parse),
-  ...currentPaths.map((path) => readFile(path, 'utf8').then(JSON.parse)),
-]);
-
-const currentBenchmarkRuns = currentRuns.map(
-  (current) =>
-    new Map(
-      current.files.flatMap((file) =>
-        file.groups.flatMap((group) =>
-          group.benchmarks.map((benchmark) => [benchmark.name, benchmark]),
-        ),
-      ),
-    ),
+const runs = await Promise.all(
+  paths.map(async (path) => {
+    const result = JSON.parse(await readFile(path, 'utf8'));
+    const benchmarks =
+      result.benchmarks ??
+      result.files.flatMap((file) =>
+        file.groups.flatMap((group) => group.benchmarks),
+      );
+    if (benchmarks.length === 0) throw new Error(`No benchmarks in ${path}`);
+    return new Map(
+      benchmarks.map((bench) => [bench.name, paired ? bench.median : bench.mean]),
+    );
+  }),
 );
+const baselineRuns = paired ? runs.filter((_, i) => i % 2 === 0) : [runs[0]];
+const currentRuns = paired ? runs.filter((_, i) => i % 2 === 1) : runs.slice(1);
 
 const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b);
@@ -37,39 +40,27 @@ const median = (values) => {
 
 let hasRegression = false;
 
-for (const benchmark of baseline.benchmarks) {
-  const results = currentBenchmarkRuns
-    .map((run) => run.get(benchmark.name)?.mean)
-    .filter((mean) => mean != null);
+const benchmarks = new Set(baselineRuns.flatMap((run) => [...run.keys()]));
+if (paired) console.log('Comparing median latencies from paired benchmark runs.');
+for (const name of benchmarks) {
+  const base = currentRuns.map((_, i) => baselineRuns[paired ? i : 0].get(name));
+  const current = currentRuns.map((run) => run.get(name));
 
-  if (results.length === 0) {
-    console.error(`Missing benchmark: ${benchmark.name}`);
+  if ([...base, ...current].some((mean) => !Number.isFinite(mean) || mean <= 0)) {
+    console.error(`Missing or invalid benchmark: ${name}`);
     hasRegression = true;
     continue;
   }
 
-  if (results.length !== currentBenchmarkRuns.length) {
-    console.error(`Incomplete benchmark: ${benchmark.name}`);
-    hasRegression = true;
-    continue;
-  }
-
-  const currentMean = median(results);
-  const change = currentMean / benchmark.mean - 1;
-  const absoluteChange = currentMean - benchmark.mean;
-  const changePercent = (change * 100).toFixed(2);
-  const isRegression = currentBenchmarkRuns.every((run) => {
-    const mean = run.get(benchmark.name)?.mean;
-
-    return (
-      mean != null &&
-      mean / benchmark.mean - 1 > regressionThreshold &&
-      mean - benchmark.mean > minimumRegressionMs
-    );
-  });
+  const changes = current.map((mean, i) => mean / base[i] - 1);
+  const isRegression = changes.every(
+    (change, i) =>
+      change > regressionThreshold &&
+      current[i] - base[i] > minimumRegressionMs,
+  );
 
   console.log(
-    `${isRegression ? 'FAIL' : 'PASS'} ${benchmark.name}: ${benchmark.mean.toFixed(4)}ms -> ${currentMean.toFixed(4)}ms (${changePercent}%)`,
+    `${isRegression ? 'FAIL' : 'PASS'} ${name}: ${median(base).toFixed(4)}ms -> ${median(current).toFixed(4)}ms (${(median(changes) * 100).toFixed(2)}%${paired ? ' paired' : ''})`,
   );
 
   hasRegression ||= isRegression;
