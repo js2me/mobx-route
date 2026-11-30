@@ -1403,6 +1403,13 @@ describe('route', () => {
     });
   });
 
+  it('validates a route pattern even when the pathname is too short', () => {
+    const route = createRoute('/long/:x:y', {
+      abortSignal: AbortSignal.abort(),
+    });
+    expect(() => route.matchPath('/')).toThrow('Missing text before "y"');
+  });
+
   it('should navigate on the same route with actual path params', async () => {
     const route = new Route('/fruits/:id');
 

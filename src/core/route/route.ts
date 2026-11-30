@@ -37,7 +37,6 @@ const annotations = {
   path: annotation.computed,
   absolutePath: annotation.computed,
   hasOpenedChildren: annotation.computed,
-  isAbleToMergeQuery: annotation.computed,
   baseUrl: annotation.computed,
   parsedPathData: annotation.computedStruct,
   params: annotation.computedStruct,
@@ -206,10 +205,28 @@ export class Route<
       return { params: {} as any, path: pathnameToCheck };
     }
 
-    this._matcher ??= match(this.tokenData, {
-      end: this.config.exact ?? false,
-      ...this.config.matchOptions,
-    });
+    if (!this._matcher) {
+      const data = this.tokenData;
+      const first = data.tokens[0];
+      const { matchOptions } = this.config;
+      // Only defer compilation for ordinary paths that need no compiler validation.
+      if (
+        first?.type === 'text' &&
+        first.value.length > pathnameToCheck.length &&
+        !matchOptions &&
+        data.tokens.every((token, i) =>
+          i % 2
+            ? token.type === 'param'
+            : token.type === 'text' && !!token.value,
+        )
+      ) {
+        return null;
+      }
+      this._matcher = match(data, {
+        end: this.config.exact ?? false,
+        ...matchOptions,
+      });
+    }
     const parsed = this._matcher(pathnameToCheck);
 
     if (parsed === false) {
