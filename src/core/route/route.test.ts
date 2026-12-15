@@ -4,6 +4,7 @@ import { observable, observe, reaction, runInAction, when } from 'mobx';
 import {
   createBrowserHistory,
   createHashHistory,
+  createMemoryHistory,
   createQueryParams,
 } from 'mobx-location-history';
 import {
@@ -556,6 +557,91 @@ describe('route', () => {
     });
 
     expect(history.location.pathname).toBe('/foo');
+  });
+
+  it.each([
+    '/app/?keep=yes#top',
+    '/app',
+  ])('keeps the initial entry when beforeOpen accepts %s', async (url) => {
+    history.replace(url, { from: 'link' });
+    const entry = { ...history.location };
+    history.resetMock();
+
+    const createUrl = vi.fn();
+    const route = new Route('/', {
+      baseUrl: '/app',
+      exact: true,
+      createUrl,
+      beforeOpen: async () => true,
+    });
+    onTestFinished(() => route.destroy());
+    await when(() => route.isOpened);
+
+    expect(createUrl).not.toHaveBeenCalled();
+    expect(history.push).not.toHaveBeenCalled();
+    expect(history.replace).not.toHaveBeenCalled();
+    expect(history.location).toEqual(entry);
+    expect(history.createHref(history.location)).toBe(url);
+  });
+
+  it('preserves the forward entry when beforeOpen accepts a Back navigation', async () => {
+    const url = '/app/users/42/details?tab=posts#latest';
+    const history = createMemoryHistory({ initialEntries: [url, '/next'] });
+    const queryParams = createQueryParams({ history });
+    const next = { ...history.location };
+    const route = new Route('/users/:id', {
+      baseUrl: '/app',
+      history,
+      queryParams,
+      beforeOpen: () => {},
+    });
+    onTestFinished(() => {
+      route.destroy();
+      queryParams.destroy();
+      history.destroy();
+    });
+
+    history.back();
+    await when(() => route.isOpened);
+    expect(history.createHref(history.location)).toBe(url);
+    expect(history.index).toBe(0);
+    history.forward();
+    expect(history.location).toEqual(next);
+    expect(route.isOpened).toBe(false);
+  });
+
+  it('keeps the matched entry when beforeOpen returns the same transaction', async () => {
+    history.replace('/app/files/a/b?filter=all#item');
+    history.resetMock();
+    const route = new Route('/files/*parts', {
+      baseUrl: '/app',
+      beforeOpen: (trx) => trx,
+    });
+    onTestFinished(() => route.destroy());
+    await when(() => !route.isOpening);
+
+    expect(route.isOpened).toBe(true);
+    expect(history.push).not.toHaveBeenCalled();
+    expect(history.replace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['params', '/app/files/a/c?tab=old'],
+    ['query', '/app/files/a/b?tab=new'],
+  ])('applies in-place %s changes from beforeOpen on a matched route', async (field, url) => {
+    history.replace('/app/files/a/b?tab=old');
+    history.resetMock();
+    const route = new Route('/files/*parts', {
+      baseUrl: '/app',
+      beforeOpen: (trx) => {
+        if (field === 'params' && trx.params) trx.params.parts[1] = 'c';
+        if (field === 'query' && trx.query) trx.query.tab = 'new';
+      },
+    });
+    onTestFinished(() => route.destroy());
+    await when(() => route.isOpened);
+
+    expect(history.push).toHaveBeenCalledExactlyOnceWith(url, null);
   });
 
   it('beforeOpen should be able to reject opening route', async () => {
@@ -2260,9 +2346,7 @@ describe('route', () => {
     // BUT this is accidental: relies on shared object reference, not intentional design
     expect(route.params).toEqual({ tab: 'settings' });
 
-    // return trx → typeof feedback === 'object' → skipHistoryUpdate = false
-    // trx.url now includes query params (fix: buildSearchString in checkPathMatch)
-    // so history.push(trx.url) preserves query params
+    // Changing the path params rebuilds the URL and preserves the query.
     expect(history.location.pathname).toBe('/service/settings');
     expect(history.location.search).toBe('?tab=settings');
   });

@@ -45,6 +45,20 @@ const annotations = {
   status: annotation.observableRef,
 };
 
+// A match may only cover a prefix of the current URL. Compare the inputs
+// around beforeOpen instead of comparing a generated URL with that prefix.
+function trackMatchedInputs(trx: NavigationTrx) {
+  const params = { ...trx.params };
+  for (const key of Object.keys(params)) {
+    // Wildcards are arrays and the hook may edit them in place.
+    if (Array.isArray(params[key])) params[key] = params[key].slice();
+  }
+  const search = buildSearchString(trx.query ?? {});
+  return () =>
+    !annotation.comparer.structural(params, trx.params) ||
+    search !== buildSearchString(trx.query ?? {});
+}
+
 /**
  * Class for creating path based route.
  *
@@ -684,6 +698,7 @@ export class Route<
     }
 
     if (this.config.beforeOpen) {
+      const inputsChanged = skipHistoryUpdate && trackMatchedInputs(trx);
       const feedback = await this.config.beforeOpen(trx);
       if (this.lifetime.isInactive) return;
 
@@ -692,20 +707,17 @@ export class Route<
         return;
       }
 
-      // Rebuild URL if beforeOpen mutated trx.params
-      const newUrl = this.createUrl(
-        trx.params as TInputParams,
-        trx.query as AnyObject,
-        false,
-      );
-      if (newUrl !== trx.url) {
-        trx.url = newUrl;
-        skipHistoryUpdate = false;
-      }
-
-      if (typeof feedback === 'object') {
-        skipHistoryUpdate = false;
+      if (typeof feedback === 'object' && feedback !== trx) {
         Object.assign(trx, feedback);
+        skipHistoryUpdate = false;
+      } else if (!inputsChanged || inputsChanged()) {
+        const url = this.createUrl(
+          trx.params as TInputParams,
+          trx.query,
+          false,
+        );
+        skipHistoryUpdate = skipHistoryUpdate && url === trx.url;
+        trx.url = url;
       }
     }
 
