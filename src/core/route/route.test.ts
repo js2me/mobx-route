@@ -625,6 +625,73 @@ describe('route', () => {
     expect(history.replace).not.toHaveBeenCalled();
   });
 
+  it('honors a state update returned in the matched transaction', async () => {
+    const url = '/app/users/42/details?tab=posts#latest';
+    history.replace(url);
+    history.resetMock();
+    const route = new Route('/users/:id', {
+      baseUrl: '/app',
+      beforeOpen: (trx) => {
+        trx.state = { checked: true };
+        trx.replace = true;
+        return trx;
+      },
+    });
+    onTestFinished(() => route.destroy());
+    await when(() => route.isOpened);
+
+    expect(history.replace).toHaveBeenCalledExactlyOnceWith(url, {
+      checked: true,
+    });
+    expect(history.push).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a delayed state update to a newer entry', async () => {
+    const pending = Promise.withResolvers<void>();
+    history.replace('/app/users/42');
+    const route = new Route('/users/:id', {
+      baseUrl: '/app',
+      beforeOpen: async (trx) => {
+        await pending.promise;
+        trx.state = { checked: true };
+        trx.replace = true;
+        return trx;
+      },
+    });
+    onTestFinished(() => route.destroy());
+    expect(route.isOpening).toBe(true);
+
+    history.push('/app/users/43', { checked: false });
+    history.resetMock();
+    pending.resolve();
+    await when(() => route.isOpened);
+
+    expect(history.replace).not.toHaveBeenCalled();
+    expect(history.push).not.toHaveBeenCalled();
+    expect(history.location.state).toEqual({ checked: false });
+  });
+
+  it('honors a redirect returned in the matched transaction', async () => {
+    history.replace('/app/private');
+    history.resetMock();
+    const route = new Route('/private', {
+      baseUrl: '/app',
+      beforeOpen: (trx) => {
+        trx.url = '/login#help';
+        trx.replace = true;
+        return trx;
+      },
+    });
+    onTestFinished(() => route.destroy());
+    await when(() => !route.isOpening);
+
+    expect(history.replace).toHaveBeenCalledExactlyOnceWith(
+      '/login#help',
+      null,
+    );
+    expect(history.push).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['params', '/app/files/a/c?tab=old'],
     ['query', '/app/files/a/b?tab=new'],
