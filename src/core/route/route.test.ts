@@ -611,7 +611,7 @@ describe('route', () => {
   });
 
   it('keeps the matched entry when beforeOpen returns the same transaction', async () => {
-    history.replace('/app/files/a/b?filter=all#item');
+    history.replace('/app/files/a/b?filter=all#item', { checked: false });
     history.resetMock();
     const route = new Route('/files/*parts', {
       baseUrl: '/app',
@@ -646,29 +646,86 @@ describe('route', () => {
     expect(history.push).not.toHaveBeenCalled();
   });
 
-  it('does not apply a delayed state update to a newer entry', async () => {
-    const pending = Promise.withResolvers<void>();
-    history.replace('/app/users/42');
-    const route = new Route('/users/:id', {
+  it('isolates in-place state edits from the original history entry', async () => {
+    const url = '/app/profile#settings';
+    history.replace(url, { page: { checked: false } });
+    history.resetMock();
+    const original = history.location.state;
+    const route = new Route('/profile', {
       baseUrl: '/app',
-      beforeOpen: async (trx) => {
-        await pending.promise;
-        trx.state = { checked: true };
-        trx.replace = true;
+      beforeOpen: (trx) => {
+        trx.state.page.checked = true;
         return trx;
       },
     });
     onTestFinished(() => route.destroy());
-    expect(route.isOpening).toBe(true);
+    await when(() => route.isOpened);
+
+    expect(history.push).toHaveBeenCalledExactlyOnceWith(url, {
+      page: { checked: true },
+    });
+    expect(original).toEqual({ page: { checked: false } });
+  });
+
+  it('validates the latest match before opening it', async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<boolean>();
+    const checked: string[] = [];
+    const afterOpen = vi.fn();
+    history.replace('/app/users/42');
+    const route = new Route('/users/:id', {
+      baseUrl: '/app',
+      beforeOpen: async (trx) => {
+        checked.push(String(trx.params?.id));
+        if (trx.params?.id === '43') return second.promise;
+        await first.promise;
+        trx.state = { checked: true };
+        trx.replace = true;
+        return trx;
+      },
+      afterOpen,
+    });
+    onTestFinished(() => route.destroy());
 
     history.push('/app/users/43', { checked: false });
     history.resetMock();
-    pending.resolve();
-    await when(() => route.isOpened);
+    first.resolve();
+    await first.promise;
+    await Promise.resolve();
+    expect(checked).toEqual(['42', '43']);
+    expect(route.isOpening).toBe(true);
+    expect(afterOpen).not.toHaveBeenCalled();
 
+    second.resolve(false);
+    await when(() => !route.isOpening);
+    expect(route.isOpened).toBe(false);
+    expect(afterOpen).not.toHaveBeenCalled();
     expect(history.replace).not.toHaveBeenCalled();
     expect(history.push).not.toHaveBeenCalled();
     expect(history.location.state).toEqual({ checked: false });
+  });
+
+  it('ignores an older redirect after a newer query was accepted', async () => {
+    const pending = Promise.withResolvers<{ url: string }>();
+    const afterOpen = vi.fn();
+    history.replace('/app/page?view=old');
+    const route = new Route('/page', {
+      baseUrl: '/app',
+      beforeOpen: (trx) => (trx.query?.view === 'old' ? pending.promise : true),
+      afterOpen,
+    });
+    onTestFinished(() => route.destroy());
+
+    history.replace('/app/page?view=new');
+    history.resetMock();
+    await Promise.resolve();
+    expect(route.isOpened).toBe(true);
+
+    pending.resolve({ url: '/obsolete' });
+    await pending.promise;
+    expect(history.push).not.toHaveBeenCalled();
+    expect(history.replace).not.toHaveBeenCalled();
+    expect(afterOpen).toHaveBeenCalledOnce();
   });
 
   it('honors a redirect returned in the matched transaction', async () => {

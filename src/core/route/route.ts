@@ -1,4 +1,4 @@
-import { createAtom, makeObservable, reaction, runInAction } from 'mobx';
+import { createAtom, makeObservable, reaction, runInAction, toJS } from 'mobx';
 import {
   buildSearchString,
   createPath,
@@ -49,14 +49,13 @@ const annotations = {
 
 // A match may only cover a prefix of the current URL. Compare the inputs
 // around beforeOpen instead of comparing a generated URL with that prefix.
-function snapshotMatch(trx: NavigationTrx, entryKey: string) {
+function snapshotMatch(trx: NavigationTrx) {
   const params = { ...trx.params };
   for (const key of Object.keys(params)) {
     // Wildcards are arrays and the hook may edit them in place.
     if (Array.isArray(params[key])) params[key] = params[key].slice();
   }
   return {
-    entryKey,
     url: trx.url,
     state: trx.state,
     replace: trx.replace,
@@ -76,8 +75,10 @@ export class Route<
   TOutputParams extends AnyObject = ParsedPathParams<TPath>,
   TQueryParams extends Record<string, any> = AnyObject,
 > {
+  #pendingMatch?: ReturnType<typeof snapshotMatch>;
   #disposal?: ReturnType<typeof createAtom>;
   private readonly lifetime = new RouteLifetime(() => {
+    this.#pendingMatch = undefined;
     if (this.status === 'unknown' && !this.#disposal) return;
     runInAction(() => {
       this.status = 'unknown';
@@ -166,9 +167,13 @@ export class Route<
 
         this.lifetime.trackReaction(
           'activation',
-          reaction(() => this.isConfigPathMatched, this.checkPathMatch, {
-            fireImmediately: true,
-          }),
+          reaction(
+            () =>
+              this.isConfigPathMatched &&
+              (config.beforeOpen ? this.history.location.key : true),
+            this.checkPathMatch,
+            { fireImmediately: true },
+          ),
         );
         if (this.lifetime.isInactive || !config.afterUpdate) return;
 
@@ -709,8 +714,8 @@ export class Route<
         // A state-only update must keep the whole URL, including child paths.
         if (
           feedback === trx &&
-          (trx.state !== match.state || trx.replace !== match.replace) &&
-          this.history.location.key === match.entryKey
+          (trx.replace !== match.replace ||
+            !annotation.comparer.structural(trx.state, match.state))
         )
           return createPath(this.history.location);
         return;
@@ -736,11 +741,13 @@ export class Route<
     }
 
     if (this.config.beforeOpen) {
-      const match = skipHistoryUpdate
-        ? snapshotMatch(trx, this.history.location.key)
-        : undefined;
+      const match = skipHistoryUpdate ? snapshotMatch(trx) : undefined;
+      this.#pendingMatch = match;
+      // Keep edits to observable state local to the guard until it commits.
+      if (match) trx.state = toJS(trx.state);
       const feedback = await this.config.beforeOpen(trx);
-      if (this.lifetime.isInactive) return;
+      if (this.lifetime.isInactive || this.#pendingMatch !== match) return;
+      this.#pendingMatch = undefined;
 
       if (feedback === false) {
         this.#setStatus('open-rejected');
@@ -800,18 +807,26 @@ export class Route<
     }
   }
 
-  private firstPathMatchingRun = true;
-
-  private checkPathMatch = async (isPathMatched: boolean) => {
+  private checkPathMatch = async (
+    entry: boolean | string,
+    previous?: boolean | string,
+  ) => {
     if (this.lifetime.isInactive) return;
+    const isPathMatched = entry !== false;
+    // A new entry for the same route supersedes its pending guard.
+    // Once open, ordinary updates still go through afterUpdate.
+    if (
+      isPathMatched &&
+      previous !== undefined &&
+      previous !== false &&
+      !this.#pendingMatch &&
+      this.status !== 'open-rejected'
+    )
+      return;
+    this.#pendingMatch = undefined;
 
-    if (this.firstPathMatchingRun) {
-      this.firstPathMatchingRun = false;
-      // ignore first 'afterClose' callback call
-      if (!isPathMatched) {
-        return;
-      }
-    }
+    // A route that starts closed has nothing to close.
+    if (!isPathMatched && previous === undefined) return;
 
     if (isPathMatched) {
       // after manual open call
