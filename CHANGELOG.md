@@ -1,5 +1,11 @@
 # mobx-route
 
+## 2.2.2
+
+### Patch Changes
+
+- [#67](https://github.com/js2me/mobx-route/pull/67) [`bf75f55`](https://github.com/js2me/mobx-route/commit/bf75f55b87c6d1e9b3402c08f3880913428ada18) Thanks [@js2me](https://github.com/js2me)! - Preserve the current history entry when `beforeOpen` accepts a matched route. Routes with a `baseUrl` now keep nested paths, query parameters, anchors and the forward history after Back.
+
 ## 2.2.1
 
 ### Patch Changes
