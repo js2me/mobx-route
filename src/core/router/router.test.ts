@@ -5,21 +5,25 @@ import { createRouter } from './router.js';
 
 afterEach(() => routeConfig.unset());
 
+function memoryLocation(url: string) {
+  const history = createMemoryHistory({ initialEntries: [url] });
+  const queryParams = createQueryParams({ history });
+  onTestFinished(() => {
+    queryParams.destroy();
+    history.destroy();
+  });
+  return { history, queryParams };
+}
+
 it.each([
   [false, undefined, '/next?page=2'],
   [false, true, '/next?lang=en&page=2'],
   [true, false, '/next?page=2'],
   [true, undefined, '/next?lang=en&page=2'],
 ] as const)('navigates with mergeQuery %s (override %s)', (globalMerge, mergeQuery, url) => {
-  const history = createMemoryHistory({
-    initialEntries: ['/initial?lang=en&page=1'],
-  });
-  routeConfig.update({ history, mergeQuery: globalMerge });
+  const { history, queryParams } = memoryLocation('/initial?lang=en&page=1');
+  routeConfig.set({ history, queryParams, mergeQuery: globalMerge });
   const router = createRouter({ routes: {} });
-  onTestFinished(() => {
-    router.query.destroy();
-    history.destroy();
-  });
 
   router.navigate('/next', {
     query: { page: 2 },
@@ -32,13 +36,9 @@ it.each([
 });
 
 it('replaces using the supplied history and query source', () => {
-  const history = createMemoryHistory({ initialEntries: ['/initial?lang=en'] });
-  const queryParams = createQueryParams({ history });
+  routeConfig.set(memoryLocation('/global?lang=de'));
+  const { history, queryParams } = memoryLocation('/initial?lang=en');
   const router = createRouter({ routes: [], history, queryParams });
-  onTestFinished(() => {
-    queryParams.destroy();
-    history.destroy();
-  });
 
   router.navigate('/next', { replace: true, mergeQuery: true, state: 'next' });
   expect(history.index).toBe(0);
