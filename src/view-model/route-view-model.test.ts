@@ -2,37 +2,20 @@ import { isComputedProp, when } from 'mobx';
 import {
   createBrowserHistory,
   createMemoryHistory,
-  type History,
 } from 'mobx-location-history';
 import { ViewModelBase } from 'mobx-view-model';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyObservable, type ObservableAnnotationsArray } from 'yummies/mobx';
 
-import { createRoute, Route, routeConfig } from '../core/index.js';
+import {
+  createRoute,
+  createVirtualRoute,
+  groupRoutes,
+  Route,
+  routeConfig,
+} from '../core/index.js';
+import { mockHistory } from '../core/test-utils/mock-history.js';
 import { RouteViewModel, withRoute } from './route-view-model.js';
-
-const mockHistory = <THistory extends History>(history: THistory) => {
-  const originPush = history.push.bind(history);
-  const originReplace = history.replace.bind(history);
-
-  const pushSpy = vi.fn(originPush);
-  const replaceSpy = vi.fn(originReplace);
-
-  const resetMock = () => {
-    pushSpy.mockReset();
-    replaceSpy.mockReset();
-  };
-
-  Object.assign(history, {
-    push: pushSpy,
-    replace: replaceSpy,
-    resetMock,
-  });
-
-  return history as THistory & {
-    resetMock: () => void;
-  };
-};
 
 describe('withRoute', () => {
   const history = mockHistory(createBrowserHistory());
@@ -143,6 +126,24 @@ describe('withRoute', () => {
     expect(isComputedProp(vm, 'query')).toBe(false);
     expect(isComputedProp(vm, 'pathParams')).toBe(false);
     route.destroy();
+  });
+
+  it('uses global query for groups and remembers the last virtual route payload', async ({
+    signal,
+  }) => {
+    const dialog = createVirtualRoute<{ id: number }>({ abortSignal: signal });
+    const group = groupRoutes({ dialog });
+    class DialogVM extends withRoute(dialog)(ViewModelBase) {}
+    class GroupVM extends withRoute(group)(ViewModelBase) {}
+    const vm = new DialogVM({} as any);
+    const groupVM = new GroupVM({} as any);
+    expect(groupVM.query).toBe(routeConfig.get().queryParams);
+    expect(groupVM.payload).toEqual({});
+    await dialog.open({ id: 7 });
+    expect(vm.query).toBe(dialog.query);
+    expect(vm.payload).toEqual({ id: 7 });
+    await dialog.close();
+    expect(vm.pathParams).toEqual({ id: 7 });
   });
 });
 

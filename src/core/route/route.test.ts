@@ -913,11 +913,27 @@ describe('route', () => {
     expect(quizRoute.isOpened).toBe(false);
   });
 
-  it('should keep quiz opened after link chain and manual quiz open', async () => {
+  function createPages() {
     const homeRoute = createRoute('/', { exact: true });
     const quizRoute = createRoute('/quiz', { exact: true });
     const aboutRoute = createRoute('/about', { exact: true });
+    const pages = [homeRoute, quizRoute, aboutRoute];
 
+    onTestFinished(() => {
+      for (const page of pages) page.destroy();
+    });
+
+    function expectActive(active: (typeof pages)[number]) {
+      for (const page of pages) {
+        expect(page.isOpened).toBe(page === active);
+        expect(page.isOpening).toBe(false);
+      }
+    }
+    return { homeRoute, quizRoute, aboutRoute, expectActive };
+  }
+
+  it('should keep quiz opened after link chain and manual quiz open', async () => {
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -933,16 +949,11 @@ describe('route', () => {
     await quizRoute.open();
     await when(() => quizRoute.isOpened);
 
-    expect(quizRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
+    expectActive(quizRoute);
   });
 
   it('should open home after manual home following link chain', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -955,19 +966,11 @@ describe('route', () => {
     await homeRoute.open();
     await when(() => homeRoute.isOpened);
 
-    expect(homeRoute.isOpened).toBe(true);
-    expect(quizRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(homeRoute);
   });
 
   it('should open home after manual quiz then link home', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -977,19 +980,11 @@ describe('route', () => {
     history.push('/');
     await when(() => homeRoute.isOpened);
 
-    expect(homeRoute.isOpened).toBe(true);
-    expect(quizRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(homeRoute);
   });
 
   it('should open home after manual replace', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -999,19 +994,11 @@ describe('route', () => {
     await homeRoute.open(null, { replace: true });
     await when(() => homeRoute.isOpened);
 
-    expect(homeRoute.isOpened).toBe(true);
-    expect(quizRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(homeRoute);
   });
 
   it('should open about after manual quiz and link about', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -1021,19 +1008,11 @@ describe('route', () => {
     history.push('/about');
     await when(() => aboutRoute.isOpened);
 
-    expect(aboutRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(quizRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
+    expectActive(aboutRoute);
   });
 
   it('should keep quiz opened after manual quiz on same path', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -1043,19 +1022,11 @@ describe('route', () => {
     await quizRoute.open();
     await when(() => quizRoute.isOpened);
 
-    expect(quizRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(quizRoute);
   });
 
   it('should open quiz after link replace and manual string open', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -1068,19 +1039,11 @@ describe('route', () => {
     await quizRoute.open('/quiz?mode=fast');
     await when(() => quizRoute.isOpened);
 
-    expect(quizRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(quizRoute);
   });
 
   it('should open about after manual home replace and link about', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -1093,19 +1056,11 @@ describe('route', () => {
     history.push('/about?from=home');
     await when(() => aboutRoute.isOpened);
 
-    expect(aboutRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(quizRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
+    expectActive(aboutRoute);
   });
 
   it('should open home after manual quiz and history replace home', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/about');
     await when(() => aboutRoute.isOpened);
 
@@ -1115,19 +1070,11 @@ describe('route', () => {
     history.replace('/', null);
     await when(() => homeRoute.isOpened);
 
-    expect(homeRoute.isOpened).toBe(true);
-    expect(quizRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(homeRoute);
   });
 
   it('should open quiz after sequential manual opens', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -1137,19 +1084,11 @@ describe('route', () => {
     await quizRoute.open();
     await when(() => quizRoute.isOpened);
 
-    expect(quizRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(quizRoute);
   });
 
   it('should open quiz after manual open from about link', async () => {
-    const homeRoute = createRoute('/', { exact: true });
-    const quizRoute = createRoute('/quiz', { exact: true });
-    const aboutRoute = createRoute('/about', { exact: true });
-
+    const { homeRoute, quizRoute, aboutRoute, expectActive } = createPages();
     history.push('/');
     await when(() => homeRoute.isOpened);
 
@@ -1159,12 +1098,7 @@ describe('route', () => {
     await quizRoute.open();
     await when(() => quizRoute.isOpened);
 
-    expect(quizRoute.isOpened).toBe(true);
-    expect(homeRoute.isOpened).toBe(false);
-    expect(aboutRoute.isOpened).toBe(false);
-    expect(quizRoute.isOpening).toBe(false);
-    expect(homeRoute.isOpening).toBe(false);
-    expect(aboutRoute.isOpening).toBe(false);
+    expectActive(quizRoute);
   });
 
   it('should be called afterOpen if route is opened at start', async () => {

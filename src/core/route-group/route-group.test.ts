@@ -57,9 +57,12 @@ describe('route-group', () => {
     expect(group.isOpened).toBe(true);
   });
 
-  it('isOpened should be true for route with opened children', () => {
-    const parentRoute = createRoute('/parent', { exact: true });
-    parentRoute.extend('/child');
+  it('isOpened follows the currently registered children', ({ signal }) => {
+    const parentRoute = createRoute('/parent', {
+      exact: true,
+      abortSignal: signal,
+    });
+    const child = parentRoute.extend('/child');
     routeConfig.get().history.push('/parent/child', null);
 
     const group = groupRoutes({
@@ -68,6 +71,10 @@ describe('route-group', () => {
 
     expect(parentRoute.isOpened).toBe(false);
     expect(parentRoute.hasOpenedChildren).toBe(true);
+    expect(group.isOpened).toBe(true);
+    parentRoute.removeChildren(child);
+    expect(group.isOpened).toBe(false);
+    parentRoute.addChildren(child);
     expect(group.isOpened).toBe(true);
   });
 

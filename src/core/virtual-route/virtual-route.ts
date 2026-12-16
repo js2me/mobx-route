@@ -1,17 +1,20 @@
-import { action, reaction, runInAction } from 'mobx';
+import { action, runInAction } from 'mobx';
 import type { IQueryParams } from 'mobx-location-history';
 import { callFunction } from 'yummies/common';
 import * as annotation from 'yummies/mobx';
 import { applyObservable, type ObservableAnnotationsArray } from 'yummies/mobx';
-import type { AnyObject, EmptyObject, IsPartial, Maybe } from 'yummies/types';
+import type { AnyObject, EmptyObject, Maybe } from 'yummies/types';
 import { routeConfig } from '../config/index.js';
-import { RouteLifetime } from '../route-lifetime.js';
+import type { WithParams } from '../navigation.js';
+import { RouteLifetime, type RouteStatus } from '../route-lifetime.js';
 import type {
   AbstractVirtualRoute,
   VirtualOpenExtraParams,
   VirtualRouteConfiguration,
   VirtualRouteTrx,
 } from './virtual-route.types.js';
+
+type Status = RouteStatus | 'opened' | 'closing';
 
 const annotations: ObservableAnnotationsArray<VirtualRoute<any>> = [
   [annotation.observable, 'params'],
@@ -21,32 +24,19 @@ const annotations: ObservableAnnotationsArray<VirtualRoute<any>> = [
 ];
 const openingHooks = ['beforeOpen', 'open'] as const;
 
-/**
- * Class for creating routes with custom activation logic
- *
- * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html)
- */
+/** [Route with custom activation logic](https://js2me.github.io/mobx-route/core/VirtualRoute.html) */
 export class VirtualRoute<
   TParams extends AnyObject | EmptyObject = EmptyObject,
   TQueryParams extends Record<string, any> = AnyObject,
 > implements AbstractVirtualRoute<TParams, TQueryParams>
 {
-  private readonly lifetime = new RouteLifetime(() => {
-    runInAction(() => {
-      this.status = 'unknown';
-    });
+  private readonly lifetime = new RouteLifetime((status: Status) => {
+    this.status = status;
   });
 
   query: IQueryParams;
   params: TParams | null = null;
-
-  protected status:
-    | 'opening'
-    | 'open-rejected'
-    | 'opened'
-    | 'closing'
-    | 'closed'
-    | 'unknown' = 'unknown';
+  protected status: Status = 'unknown';
 
   private openChecker: Maybe<VirtualRouteConfiguration<TParams>['checkOpened']>;
   // Undefined until the initial route state is observable.
@@ -54,37 +44,23 @@ export class VirtualRoute<
 
   private skipAutoOpenClose = false;
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isouteropened)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isouteropened) */
   isOuterOpened: boolean | undefined;
 
   constructor(protected config: VirtualRouteConfiguration<TParams> = {}) {
     this.query = config.queryParams ?? routeConfig.get().queryParams;
-    this.lifetime.initialize(
-      config.abortSignal,
-      () => this.destroy(),
-      () => {
-        const hadChecker = this.readInitialState();
-        applyObservable(this, annotations);
-        this.observingChecker = false;
-        if (hadChecker) this.observeOpenChecker();
-        if (this.lifetime.isInactive) return;
+    this.lifetime.initialize(config.abortSignal, this, () => {
+      const hadChecker = this.readInitialState();
+      applyObservable(this, annotations);
+      this.observingChecker = false;
+      if (hadChecker) this.observeOpenChecker();
 
-        this.lifetime.trackReaction(
-          'updates',
-          reaction(
-            () => (this.status === 'opened' ? this.query.data : undefined),
-            (value, prevValue) => {
-              if (value === undefined || prevValue === undefined) return;
-              this.notifyOpened(true);
-            },
-            { equals: annotation.comparer.structural },
-          ),
-        );
-        if (this.status === 'opened') this.notifyOpened(false);
-      },
-    );
+      this.lifetime.watchUpdates(
+        () => (this.status === 'opened' ? this.query.data : undefined),
+        () => this.notifyOpened('afterUpdate'),
+      );
+      if (this.status === 'opened') this.notifyOpened('afterOpen');
+    });
   }
 
   private readInitialState() {
@@ -103,15 +79,11 @@ export class VirtualRoute<
   }
 
   private observeOpenChecker() {
-    if (this.observingChecker !== false || this.lifetime.isInactive) return;
+    if (this.observingChecker !== false) return;
     this.observingChecker = true;
-    this.lifetime.trackReaction(
-      'activation',
-      reaction(
-        () => (this.lifetime.isInactive ? undefined : this.openChecker?.(this)),
-        (isOpened) => this.onOuterOpenChanged(isOpened),
-        { fireImmediately: true },
-      ),
+    this.lifetime.activate(
+      () => (this.lifetime.isInactive ? undefined : this.openChecker?.(this)),
+      (isOpened) => this.onOuterOpenChanged(isOpened),
     );
   }
 
@@ -132,9 +104,7 @@ export class VirtualRoute<
     }
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isopened)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isopened) */
   get isOpened() {
     return (
       this.status === 'opened' &&
@@ -143,23 +113,17 @@ export class VirtualRoute<
     );
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isopening)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isopening) */
   get isOpening() {
     return this.status === 'opening' && !this.lifetime.isInactive;
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isclosing)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#isclosing) */
   get isClosing() {
     return this.status === 'closing' && !this.lifetime.isInactive;
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#setopenchecker)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#setopenchecker) */
   setOpenChecker(
     openChecker: Maybe<VirtualRouteConfiguration<TParams>['checkOpened']>,
   ) {
@@ -167,25 +131,19 @@ export class VirtualRoute<
     if (openChecker) this.observeOpenChecker();
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#open)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#open) */
   async open(
-    ...[params, extra]: IsPartial<TParams> extends true
-      ? [
-          params?: Maybe<TParams>,
-          extraParams?: VirtualOpenExtraParams<TQueryParams>,
-        ]
-      : [params: TParams, extraParams?: VirtualOpenExtraParams<TQueryParams>]
+    ...[params, extra]: WithParams<
+      TParams,
+      [extraParams?: VirtualOpenExtraParams<TQueryParams>]
+    >
   ): Promise<void> {
     return this.runManualTransition(() =>
       this.confirmOpening({ params: params ?? null, extra }),
     );
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/VirtualRoute.html#close)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/VirtualRoute.html#close) */
   async close() {
     return this.runManualTransition(() => this.confirmClosing('manual'));
   }
@@ -201,12 +159,12 @@ export class VirtualRoute<
   }
 
   private async confirmOpening({ params, extra }: VirtualRouteTrx) {
-    const isUpdate = this.status === 'opened';
-    if (!this.transitionTo('opening')) return;
+    const onOpened = this.status === 'opened' ? 'afterUpdate' : 'afterOpen';
+    if (!this.lifetime.transition('opening')) return;
 
     for (const hook of openingHooks) {
       if ((await this.config[hook]?.(params, this)) === false) {
-        this.transitionTo('open-rejected');
+        this.lifetime.transition('open-rejected');
         return;
       }
       if (this.lifetime.isInactive) return;
@@ -219,13 +177,12 @@ export class VirtualRoute<
       }
       if (this.lifetime.isInactive) return;
       this.params = params;
-      if (this.transitionTo('opened')) this.notifyOpened(isUpdate);
+      if (this.lifetime.transition('opened')) this.notifyOpened(onOpened);
     });
   }
 
-  private notifyOpened(isUpdate: boolean) {
-    if (this.lifetime.isInactive) return;
-    this.config[isUpdate ? 'afterUpdate' : 'afterOpen']?.(this.params, this);
+  private notifyOpened(hook: 'afterOpen' | 'afterUpdate') {
+    if (!this.lifetime.isInactive) this.config[hook]?.(this.params, this);
   }
 
   private async confirmClosing(mode: 'manual' | 'automatic') {
@@ -234,14 +191,13 @@ export class VirtualRoute<
 
     // An explicit close that has already started may finish after manual disposal.
     const canFinish = () =>
-      !this.lifetime.isAborted &&
-      (mode === 'manual' || !this.lifetime.isInactive);
-    this.transitionTo('closing');
+      mode === 'manual' ? !this.lifetime.isAborted : !this.lifetime.isInactive;
+    this.lifetime.transition('closing');
 
     const approved =
       canFinish() && (await this.config.beforeClose?.()) !== false;
     if (!approved || !canFinish() || this.config.close?.(this) === false) {
-      this.transitionTo(lastStatus);
+      this.lifetime.transition(lastStatus);
       return;
     }
 
@@ -258,14 +214,6 @@ export class VirtualRoute<
 
   destroy() {
     this.lifetime.dispose();
-  }
-
-  private transitionTo(status: VirtualRoute<TParams>['status']) {
-    if (this.lifetime.isInactive) return false;
-    runInAction(() => {
-      this.status = status;
-    });
-    return !this.lifetime.isInactive;
   }
 }
 

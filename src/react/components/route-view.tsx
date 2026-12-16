@@ -4,6 +4,7 @@ import type {
   AnyRoute,
   AnyVirtualRoute,
 } from 'mobx-route';
+import { isActive } from '../route-props.js';
 
 export type RouteViewComponent<TRoute extends AnyAbstractRouteEntity> =
   React.ComponentType<RouteViewProps<TRoute>>;
@@ -17,9 +18,7 @@ export interface RouteViewConfigWithRoute<
 > {
   route: TRoute;
   view?: RouteViewComponent<TRoute>;
-  /**
-   * Case when route is not opened
-   */
+  /** Rendered while the route is closed. */
   fallback?: React.ReactNode;
   children?:
     | React.ReactNode
@@ -49,35 +48,19 @@ type RouteViewBaseComponent = <TRoute extends AnyAbstractRouteEntity>(
 function RouteViewBase<TRoute extends AnyAbstractRouteEntity>(
   props: Readonly<RouteViewConfig<TRoute>>,
 ): React.ReactNode {
-  let Component: React.ComponentType<any> | undefined;
-
   if (!('route' in props)) {
     return typeof props.children === 'function'
       ? props.children()
       : props.children;
   }
+  const { route, view: View, children, fallback } = props;
+  if (!isActive(route)) return fallback ?? null;
 
-  const isOpening =
-    'isOpening' in props.route &&
-    Boolean((props.route as { isOpening?: boolean }).isOpening);
-
-  if (!props.route.isOpened && !isOpening) {
-    return props.fallback ?? null;
-  }
-
-  Component = props.view;
-
-  const params: any = 'params' in props.route ? props.route.params : {};
-
-  if (Component) {
-    return <Component params={params}>{props.children}</Component>;
-  }
-
-  if (typeof props.children === 'function') {
-    return props.children(params, props.route);
-  }
-
-  return props.children;
+  const params = (
+    'params' in route ? route.params : {}
+  ) as RouteViewProps<TRoute>['params'];
+  if (View) return <View params={params}>{children as React.ReactNode}</View>;
+  return typeof children === 'function' ? children(params, route) : children;
 }
 
 export const RouteView = observer(RouteViewBase) as RouteViewBaseComponent;

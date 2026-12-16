@@ -1,37 +1,11 @@
 import { render, screen } from '@testing-library/react';
-import { createBrowserHistory, type History } from 'mobx-location-history';
+import { createBrowserHistory } from 'mobx-location-history';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sleep } from 'yummies/async';
 import { createRoute, routeConfig } from '../../core/index.js';
 
-const { loadableMock } = vi.hoisted(() => ({
-  loadableMock: vi.fn(),
-}));
-
+import { mockHistory } from '../../core/test-utils/mock-history.js';
 import { RouteView } from './route-view.js';
-
-const mockHistory = <THistory extends History>(history: THistory) => {
-  const originPush = history.push.bind(history);
-  const originReplace = history.replace.bind(history);
-
-  const pushSpy = vi.fn(originPush);
-  const replaceSpy = vi.fn(originReplace);
-
-  const resetMock = () => {
-    pushSpy.mockReset();
-    replaceSpy.mockReset();
-  };
-
-  Object.assign(history, {
-    push: pushSpy,
-    replace: replaceSpy,
-    resetMock,
-  });
-
-  return history as THistory & {
-    resetMock: () => void;
-  };
-};
 
 describe('<RouteView />', () => {
   const history = mockHistory(createBrowserHistory());
@@ -47,13 +21,6 @@ describe('<RouteView />', () => {
     globalThis.history.replaceState(null, '', '/');
     window.history.replaceState(null, '', '/');
     history.resetMock();
-
-    loadableMock.mockReset();
-    loadableMock.mockImplementation(() => {
-      return ({ params, children }: any) => (
-        <div>{`lazy:${params.id}:${children ?? ''}`}</div>
-      );
-    });
   });
 
   it('should render static children when route is not provided', () => {

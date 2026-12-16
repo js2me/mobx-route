@@ -8,71 +8,55 @@ import type { Route } from './route.js';
 
 export type NavigationTrx<
   TParams extends AnyObject = AnyObject,
-  TQueryParams extends Record<string, any> = AnyObject,
+  TQuery extends Record<string, any> = AnyObject,
 > = {
   state?: any;
-
-  /**
-   * path parameters
-   *
-   * can be received from extended routes
-   */
+  /** Path params, including inherited ones. */
   params?: TParams;
-
   url: string;
-
   replace?: boolean;
-
-  query?: Partial<TQueryParams>;
-
+  query?: Partial<TQuery>;
   preferSkipHistoryUpdate?: boolean;
 };
 
-/**
- * Returning `false` means ignore navigation
- */
+/** Returning `false` means ignore navigation */
 export type BeforeOpenFeedback =
   | void
   | boolean
   | Pick<NavigationTrx, 'url' | 'state' | 'replace'>;
 
 export interface UrlCreateParams<
-  TInputParams,
-  TQueryParams extends Record<string, any> = AnyObject,
+  TInput,
+  TQuery extends Record<string, any> = AnyObject,
 > {
   baseUrl?: string | undefined;
-  params: TInputParams;
-  query: Partial<TQueryParams>;
+  params: TInput;
+  query: Partial<TQuery>;
 }
 
 export type UrlCreateParamsFn<
-  TInputParams = any,
-  TQueryParams extends Record<string, any> = AnyObject,
+  TInput = any,
+  TQuery extends Record<string, any> = AnyObject,
 > = (
-  params: UrlCreateParams<TInputParams, TQueryParams>,
+  params: UrlCreateParams<TInput, TQuery>,
   currentQueryData: RawQueryParamsData,
-) => Maybe<UrlCreateParams<TInputParams, TQueryParams>>;
+) => Maybe<UrlCreateParams<TInput, TQuery>>;
 
-/**
- * Output options for `createUrl()` (third argument).
- * @see [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#createurl)
- */
+/** [Options for `createUrl()`](https://js2me.github.io/mobx-route/core/Route.html#createurl) */
 export interface CreatedUrlOutputParams {
-  /** @see [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#createurl) */
+  /** Merge the current query before applying supplied values. */
   mergeQuery?: boolean;
-  /** @see [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#createurl) */
+  /** Omit the search string from the resulting URL. */
   omitQuery?: boolean;
 }
 
 export interface RouteConfiguration<
   TPath extends string,
-  TInputParams extends InputPathParams<TPath> = InputPathParams<TPath>,
-  TOutputParams extends AnyObject = ParsedPathParams<TPath>,
-  TQueryParams extends Record<string, any> = AnyObject,
+  TInput extends InputPathParams<TPath> = InputPathParams<TPath>,
+  TOutput extends AnyObject = ParsedPathParams<TPath>,
+  TQuery extends Record<string, any> = AnyObject,
 > extends Omit<Partial<RouteGlobalConfig>, 'createUrl'> {
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#abortsignal)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#abortsignal) */
   abortSignal?: AbortSignal;
   index?: boolean;
   hash?: boolean;
@@ -81,66 +65,36 @@ export interface RouteConfiguration<
    * @default false
    */
   exact?: boolean;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#meta)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#meta) */
   meta?: AnyObject;
   parseOptions?: ParseOptions;
   matchOptions?: MatchOptions & ParseOptions;
   parent?: AnyRoute | null;
   children?: AnyRoute[];
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#params)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#params) */
   params?: (
     params: ParsedPathParams<TPath>,
     meta: AnyObject | undefined,
-  ) => TOutputParams | null | false;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#checkopened)
-   */
+  ) => TOutput | null | false;
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#checkopened) */
   checkOpened?: (parsedPathData: ParsedPathData<NoInfer<TPath>>) => boolean;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#beforeopen)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#beforeopen) */
   beforeOpen?: (
-    navigationTransaction: NavigationTrx<
-      NoInfer<TInputParams>,
-      NoInfer<TQueryParams>
-    >,
+    navigationTransaction: NavigationTrx<NoInfer<TInput>, NoInfer<TQuery>>,
   ) => MaybePromise<BeforeOpenFeedback>;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#afterclose)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#afterclose) */
   afterClose?: () => void;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#afteropen)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#afteropen) */
   afterOpen?: (
     data: ParsedPathData<NoInfer<TPath>>,
-    route: Route<
-      NoInfer<TPath>,
-      NoInfer<TInputParams>,
-      NoInfer<TOutputParams>,
-      NoInfer<TQueryParams>
-    >,
+    route: NoInfer<Route<TPath, TInput, TOutput, TQuery>>,
   ) => void;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#afterupdate)
-   */
-  afterUpdate?: (
-    data: ParsedPathData<NoInfer<TPath>>,
-    route: Route<
-      NoInfer<TPath>,
-      NoInfer<TInputParams>,
-      NoInfer<TOutputParams>,
-      NoInfer<TQueryParams>
-    >,
-  ) => void;
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#createurl)
-   */
-  createUrl?: UrlCreateParamsFn<TInputParams, TQueryParams>;
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#afterupdate) */
+  afterUpdate?: NonNullable<
+    RouteConfiguration<TPath, TInput, TOutput, TQuery>['afterOpen']
+  >;
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#createurl) */
+  createUrl?: UrlCreateParamsFn<TInput, TQuery>;
 }
 
 export type AnyRoute = Route<any, any, any, any>;
@@ -152,9 +106,7 @@ export type ParsedPathParam = string;
 type Simplify<T> = T extends infer U ? { [K in keyof U]: U[K] } : never;
 
 export type RouteParams<TRoute extends AnyAbstractRouteEntity> =
-  TRoute extends {
-    pathDeclaration: string;
-  }
+  TRoute extends { pathDeclaration: string }
     ? ParsedPathParams<TRoute['pathDeclaration']>
     : TRoute extends { params: infer TParams }
       ? Exclude<TParams, null>
@@ -189,11 +141,11 @@ export type InputPathParams<Path extends string> = PathToObject<
 >;
 
 export interface RouteNavigateParams<
-  TQueryParams extends Record<string, any> = AnyObject,
+  TQuery extends Record<string, any> = AnyObject,
 > {
   replace?: boolean;
   state?: any;
-  query?: Partial<TQueryParams>;
+  query?: Partial<TQuery>;
   mergeQuery?: boolean;
 }
 
@@ -208,8 +160,8 @@ export type InferPath<T extends AnyRoute> =
 export type InferInputParams<T extends AnyRoute> =
   T extends VirtualRoute<infer TParams>
     ? TParams
-    : T extends Route<any, infer TInputParams, any, any>
-      ? TInputParams
+    : T extends Route<any, infer TInput, any, any>
+      ? TInput
       : never;
 
 export type InferParams<T extends AnyRoute> =
@@ -226,4 +178,4 @@ export type InferParams<T extends AnyRoute> =
  * The actual `route.query.data` values are always `Record<string, string>` at runtime.
  */
 export type InferQueryParams<T extends AnyRoute> =
-  T extends Route<any, any, any, infer TQueryParams> ? TQueryParams : never;
+  T extends Route<any, any, any, infer TQuery> ? TQuery : never;
