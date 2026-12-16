@@ -1,6 +1,7 @@
-import { createAtom, makeObservable, reaction, runInAction } from 'mobx';
+import { createAtom, makeObservable, reaction, runInAction, toJS } from 'mobx';
 import {
   buildSearchString,
+  createPath,
   type History,
   type IQueryParams,
 } from 'mobx-location-history';
@@ -17,6 +18,7 @@ import { routeConfig } from '../config/index.js';
 import { RouteLifetime } from '../route-lifetime.js';
 import type {
   AnyRoute,
+  BeforeOpenFeedback,
   CreatedUrlOutputParams,
   InputPathParams,
   NavigationTrx,
@@ -45,6 +47,23 @@ const annotations = {
   status: annotation.observableRef,
 };
 
+// A match may only cover a prefix of the current URL. Compare the inputs
+// around beforeOpen instead of comparing a generated URL with that prefix.
+function snapshotMatch(trx: NavigationTrx) {
+  const params = { ...trx.params };
+  for (const key of Object.keys(params)) {
+    // Wildcards are arrays and the hook may edit them in place.
+    if (Array.isArray(params[key])) params[key] = params[key].slice();
+  }
+  return {
+    url: trx.url,
+    state: trx.state,
+    replace: trx.replace,
+    params,
+    search: buildSearchString(trx.query ?? {}),
+  };
+}
+
 /**
  * Class for creating path based route.
  *
@@ -56,8 +75,10 @@ export class Route<
   TOutputParams extends AnyObject = ParsedPathParams<TPath>,
   TQueryParams extends Record<string, any> = AnyObject,
 > {
+  #pendingMatch?: ReturnType<typeof snapshotMatch>;
   #disposal?: ReturnType<typeof createAtom>;
   private readonly lifetime = new RouteLifetime(() => {
+    this.#pendingMatch = undefined;
     if (this.status === 'unknown' && !this.#disposal) return;
     runInAction(() => {
       this.status = 'unknown';
@@ -146,9 +167,13 @@ export class Route<
 
         this.lifetime.trackReaction(
           'activation',
-          reaction(() => this.isConfigPathMatched, this.checkPathMatch, {
-            fireImmediately: true,
-          }),
+          reaction(
+            () =>
+              this.isConfigPathMatched &&
+              (config.beforeOpen ? this.history.location.key : true),
+            this.checkPathMatch,
+            { fireImmediately: true },
+          ),
         );
         if (this.lifetime.isInactive || !config.afterUpdate) return;
 
@@ -669,6 +694,38 @@ export class Route<
     return this._tokenData;
   }
 
+  // An undefined result keeps the entry that triggered the match.
+  #resolveBeforeOpen(
+    trx: NavigationTrx<TInputParams, TQueryParams>,
+    feedback: BeforeOpenFeedback,
+    match?: ReturnType<typeof snapshotMatch>,
+  ): string | undefined {
+    if (typeof feedback === 'object' && feedback !== trx) {
+      Object.assign(trx, feedback);
+      return trx.url;
+    }
+
+    if (match) {
+      if (feedback === trx && trx.url !== match.url) return trx.url;
+      if (
+        annotation.comparer.structural(match.params, trx.params) &&
+        match.search === buildSearchString(trx.query ?? {})
+      ) {
+        // A state-only update must keep the whole URL, including child paths.
+        if (
+          feedback === trx &&
+          (trx.replace !== match.replace ||
+            !annotation.comparer.structural(trx.state, match.state))
+        )
+          return createPath(this.history.location);
+        return;
+      }
+    }
+
+    const url = this.createUrl(trx.params as TInputParams, trx.query, false);
+    if (!match || feedback === trx || url !== trx.url) return url;
+  }
+
   protected async confirmOpening(
     trx: NavigationTrx<TInputParams, TQueryParams>,
   ) {
@@ -684,29 +741,22 @@ export class Route<
     }
 
     if (this.config.beforeOpen) {
+      const match = skipHistoryUpdate ? snapshotMatch(trx) : undefined;
+      this.#pendingMatch = match;
+      // Keep edits to observable state local to the guard until it commits.
+      if (match) trx.state = toJS(trx.state);
       const feedback = await this.config.beforeOpen(trx);
-      if (this.lifetime.isInactive) return;
+      if (this.lifetime.isInactive || this.#pendingMatch !== match) return;
+      this.#pendingMatch = undefined;
 
       if (feedback === false) {
         this.#setStatus('open-rejected');
         return;
       }
 
-      // Rebuild URL if beforeOpen mutated trx.params
-      const newUrl = this.createUrl(
-        trx.params as TInputParams,
-        trx.query as AnyObject,
-        false,
-      );
-      if (newUrl !== trx.url) {
-        trx.url = newUrl;
-        skipHistoryUpdate = false;
-      }
-
-      if (typeof feedback === 'object') {
-        skipHistoryUpdate = false;
-        Object.assign(trx, feedback);
-      }
+      const url = this.#resolveBeforeOpen(trx, feedback, match);
+      skipHistoryUpdate = url === undefined;
+      if (url !== undefined) trx.url = url;
     }
 
     if (this.lifetime.isInactive) return;
@@ -757,18 +807,26 @@ export class Route<
     }
   }
 
-  private firstPathMatchingRun = true;
-
-  private checkPathMatch = async (isPathMatched: boolean) => {
+  private checkPathMatch = async (
+    entry: boolean | string,
+    previous?: boolean | string,
+  ) => {
     if (this.lifetime.isInactive) return;
+    const isPathMatched = entry !== false;
+    // A new entry for the same route supersedes its pending guard.
+    // Once open, ordinary updates still go through afterUpdate.
+    if (
+      isPathMatched &&
+      previous !== undefined &&
+      previous !== false &&
+      !this.#pendingMatch &&
+      this.status !== 'open-rejected'
+    )
+      return;
+    this.#pendingMatch = undefined;
 
-    if (this.firstPathMatchingRun) {
-      this.firstPathMatchingRun = false;
-      // ignore first 'afterClose' callback call
-      if (!isPathMatched) {
-        return;
-      }
-    }
+    // A route that starts closed has nothing to close.
+    if (!isPathMatched && previous === undefined) return;
 
     if (isPathMatched) {
       // after manual open call
@@ -797,11 +855,12 @@ export class Route<
 
       const pathData = this.parsedPathData;
       if (!pathData) return;
+      const query = this.query.data;
       const trx: NavigationTrx<TInputParams, TQueryParams> = {
-        url: `${pathData.path}${buildSearchString(this.query.data)}`,
+        url: `${pathData.path}${buildSearchString(query)}`,
         params: pathData.params as TInputParams,
         state: this.history.location.state,
-        query: this.query.data as Partial<TQueryParams>,
+        query: query as Partial<TQueryParams>,
         preferSkipHistoryUpdate: true,
       };
 

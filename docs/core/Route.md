@@ -569,6 +569,10 @@ route.isOpened; // false
 Called before the URL changes (from `open()` or path-match sync). Receives `NavigationTrx`: `url`, `params`, `query`, `state`, `replace`, `preferSkipHistoryUpdate`.  
 Return `false` to cancel, or `{ url, state?, replace? }` to redirect.
 
+When a URL already matches the route, accepting it leaves the history entry intact. This preserves child paths, query strings, fragments, and the browser's Forward history after Back. Changing `trx.params` or `trx.query` in the hook still rebuilds the URL.
+
+If the browser moves to a different entry while an asynchronous `beforeOpen` is pending, the route checks the new match and ignores the previous result. Once the route has opened, parameter and query changes continue to use `afterUpdate`.
+
 ```ts
 const route = createRoute('/foo/bar', {
   beforeOpen: (trx) => {
