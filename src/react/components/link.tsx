@@ -17,7 +17,8 @@ import {
   useRef,
 } from 'react';
 import { isShallowEqual } from 'yummies/data';
-import type { IsPartial, Maybe } from 'yummies/types';
+import type { Maybe } from 'yummies/types';
+import type { ParamsProp } from '../route-props.js';
 
 interface LinkAnchorProps
   extends Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'> {
@@ -26,19 +27,9 @@ interface LinkAnchorProps
 
 type LinkPathRouteProps<TRoute extends AnyRoute> = {
   to: TRoute;
-} & (IsPartial<InputPathParams<TRoute['pathDeclaration']>> extends true
-  ? {
-      params?: InputPathParams<TRoute['pathDeclaration']> | null | undefined;
-    }
-  : { params: InputPathParams<TRoute['pathDeclaration']> });
+} & ParamsProp<InputPathParams<TRoute['pathDeclaration']>>;
 
-type LinkSimpleRouteProps =
-  | {
-      to: string;
-    }
-  | {
-      href: Maybe<string>;
-    };
+type LinkSimpleRouteProps = { to: string } | { href: Maybe<string> };
 
 export type LinkProps<TRoute extends AnyRoute> = LinkAnchorProps &
   RouteNavigateParams &
@@ -65,71 +56,42 @@ export const Link = observer(
       asChild,
       children,
       params,
-      // route navigate params
       query,
       replace,
       state,
-      //
-      ...outerAnchorProps
+      ...anchor
     } = props;
 
-    const isExternalNavigation =
-      outerAnchorProps.target === '_blank' ||
-      outerAnchorProps.target === 'blank';
-    const queryDataRef = useRef<RouteNavigateParams['query']>(query);
+    const newTab = anchor.target === '_blank' || anchor.target === 'blank';
+    const queryDataRef = useRef(query);
 
     if (!isShallowEqual(queryDataRef.current, query)) {
       queryDataRef.current = query;
     }
 
-    const { href, navigateParams } = useMemo(() => {
-      const navigateParams: RouteNavigateParams = {
-        mergeQuery,
-        query,
-        replace,
-        state,
-      };
-
+    const href = useMemo(() => {
       const cfg = routeConfig.get();
-
-      let href: string = '';
-
-      if (outerHref) {
-        href = outerHref;
-      } else if (to) {
+      let url = outerHref || '';
+      if (!url && to) {
         if (typeof to === 'string') {
-          const isNeedToMergeQuery =
-            navigateParams.mergeQuery ?? cfg.mergeQuery;
-
-          const [path, ...querySegments] = to.split('?');
-
-          const existedQuery = parseSearchString(querySegments.join('?'));
-
-          const query = {
-            ...(isNeedToMergeQuery ? cfg.queryParams.data : {}),
-            ...existedQuery,
-            ...navigateParams.query,
-          };
-
-          href = `${path}${buildSearchString(query)}`;
+          const [path, ...search] = to.split('?');
+          url =
+            path +
+            buildSearchString({
+              ...((mergeQuery ?? cfg.mergeQuery) ? cfg.queryParams.data : {}),
+              ...parseSearchString(search.join('?')),
+              ...query,
+            });
         } else {
-          href = to.createUrl(
-            params,
-            navigateParams.query,
-            navigateParams.mergeQuery,
-          );
+          url = to.createUrl(params, query, mergeQuery);
         }
       }
-
-      return {
-        href: cfg.formatLinkHref?.(href) ?? href,
-        navigateParams,
-      };
+      return cfg.formatLinkHref?.(url) ?? url;
     }, [mergeQuery, replace, state, outerHref, to, queryDataRef.current]);
 
     const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
       if (
-        isExternalNavigation ||
+        newTab ||
         event.ctrlKey ||
         event.metaKey ||
         event.altKey ||
@@ -138,30 +100,18 @@ export const Link = observer(
       )
         return;
 
-      outerAnchorProps.onClick?.(event);
+      anchor.onClick?.(event);
 
-      if (
-        !event.defaultPrevented &&
-        !href.startsWith('https://') &&
-        !href.startsWith('http://')
-      ) {
-        event.preventDefault();
-
-        if (navigateParams.replace) {
-          routeConfig.get().history.replace(href, navigateParams.state);
-        } else {
-          routeConfig.get().history.push(href, navigateParams.state);
-        }
-      }
+      if (event.defaultPrevented || /^https?:\/\//.test(href)) return;
+      event.preventDefault();
+      routeConfig.get().history[replace ? 'replace' : 'push'](href, state);
     };
 
     const anchorProps = {
-      ...outerAnchorProps,
+      ...anchor,
       href,
       onClick: handleClick,
-      rel:
-        outerAnchorProps.rel ??
-        (isExternalNavigation ? 'noopener noreferrer' : undefined),
+      rel: anchor.rel ?? (newTab ? 'noopener noreferrer' : undefined),
     };
 
     return asChild && isValidElement(children) ? (

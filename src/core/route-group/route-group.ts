@@ -13,87 +13,54 @@ const annotations: ObservableAnnotationsArray<RouteGroup<any>> = [
   [annotation.observableShallow, 'routes'],
 ];
 
-/**
- * Class for grouping related routes and managing their state.
- *
- * [**Documentation**](https://js2me.github.io/mobx-route/core/groupRoutes.html)
- */
+/** [Group of related routes](https://js2me.github.io/mobx-route/core/groupRoutes.html) */
 export class RouteGroup<TRoutesCollection extends RoutesCollection>
   implements AbstractRouteGroup<TRoutesCollection>
 {
-  routes: TRoutesCollection;
-
   constructor(
-    routes: TRoutesCollection,
+    public routes: TRoutesCollection,
     private _indexRoute?: AnyRouteEntity,
   ) {
-    this.routes = routes;
-
     applyObservable(this, annotations);
   }
 
-  /**
-   * Returns true if at least one route in the group is open.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/groupRoutes.html#isopened)
-   */
+  /** [Whether any route or child in this group is open](https://js2me.github.io/mobx-route/core/groupRoutes.html#isopened) */
   get isOpened(): boolean {
-    const routes = Object.values(this.routes);
-    return routes.some(
+    return Object.values(this.routes).some(
       (route) =>
         route.isOpened ||
         ('hasOpenedChildren' in route && route.hasOpenedChildren),
     );
   }
 
-  /**
-   * First found index route.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/groupRoutes.html#indexroute)
-   */
+  /** [First index route](https://js2me.github.io/mobx-route/core/groupRoutes.html#indexroute) */
   get indexRoute(): AnyRouteEntity | undefined {
     return (this._indexRoute ??
       Object.values(this.routes).find(
         (route) => 'isIndex' in route && route.isIndex,
-      )) as unknown as AnyRouteEntity;
+      )) as AnyRouteEntity | undefined;
   }
 
-  /**
-   * `true` if `open()` has a target to navigate to —
-   * either an own index route or a nested `RouteGroup` that itself can navigate.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/groupRoutes.html#cannavigate)
-   */
+  /** [Whether `open()` can navigate to a route](https://js2me.github.io/mobx-route/core/groupRoutes.html#cannavigate) */
   get canNavigate(): boolean {
-    if (this.indexRoute) return true;
-
-    for (const routeName in this.routes) {
-      const route = this.routes[routeName];
-      if (route instanceof RouteGroup && route.canNavigate) {
-        return true;
-      }
-    }
-
-    return false;
+    return !!(this.indexRoute || this.navigableGroup);
   }
 
-  /**
-   * Main navigation method for the group.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/groupRoutes.html#open)
-   */
-  open(...args: any[]) {
-    if (this.indexRoute && 'open' in this.indexRoute) {
-      this.indexRoute.open(...args);
-      return;
+  private get navigableGroup(): RouteGroup<RoutesCollection> | undefined {
+    for (const key in this.routes) {
+      const route = this.routes[key];
+      if (route instanceof RouteGroup && route.canNavigate) return route;
     }
+    return undefined;
+  }
 
-    for (const routeName in this.routes) {
-      const route = this.routes[routeName];
-      if (route instanceof RouteGroup && route.canNavigate) {
-        route.open(...args);
-        return;
-      }
+  /** [Open the group’s index route or first navigable subgroup](https://js2me.github.io/mobx-route/core/groupRoutes.html#open) */
+  open(...args: any[]) {
+    const index = this.indexRoute;
+    const target = index && 'open' in index ? index : this.navigableGroup;
+    if (target) {
+      target.open(...args);
+      return;
     }
 
     if (process.env.NODE_ENV !== 'production') {
@@ -108,11 +75,7 @@ export class RouteGroup<TRoutesCollection extends RoutesCollection>
   }
 }
 
-/**
- * Helper for creating route groups.
- *
- * [**Documentation**](https://js2me.github.io/mobx-route/core/groupRoutes.html)
- */
+/** [Create a route group](https://js2me.github.io/mobx-route/core/groupRoutes.html) */
 export const groupRoutes = <TRoutesCollection extends RoutesCollection>(
   routes: TRoutesCollection,
   indexRoute?: AnyRouteEntity,

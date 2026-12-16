@@ -4,10 +4,11 @@ import {
   intercept,
   observable,
   observe,
+  onBecomeUnobserved,
   runInAction,
   when,
 } from 'mobx';
-import { createBrowserHistory } from 'mobx-location-history';
+import { createBrowserHistory, createQueryParams } from 'mobx-location-history';
 import {
   afterEach,
   beforeAll,
@@ -103,207 +104,61 @@ describe('VirtualRoute', () => {
     expect(route.query.data).toEqual({ id: '123' });
   });
 
-  it('route should complete full lyfecicle of open (without checkOpened)', async () => {
-    const lifecycle: string[] = [];
-
-    const beforeOpenFn = vi.fn(() => {
-      lifecycle.push('beforeOpen');
-    });
-    const afterOpenFn = vi.fn(() => {
-      lifecycle.push('afterOpen');
-    });
-    const beforeCloseFn = vi.fn(() => {
-      lifecycle.push('beforeClose');
-    });
-    const afterCloseFn = vi.fn(() => {
-      lifecycle.push('afterClose');
-    });
-    const openFn = vi.fn(() => {
-      lifecycle.push('open');
-    });
-
+  it.each([
+    'manual',
+    'manual with checker',
+    'automatic',
+  ])('runs open and close hooks once in order (%s)', async (mode) => {
+    const events: string[] = [];
+    const checkOpened = vi.fn(() => history.locationUrl.startsWith('/foo'));
     const route = createVirtualRoute({
-      beforeOpen: beforeOpenFn,
-      afterOpen: afterOpenFn,
-      open: openFn,
-      afterClose: afterCloseFn,
-      beforeClose: beforeCloseFn,
+      checkOpened: mode === 'manual' ? undefined : checkOpened,
+      beforeOpen() {
+        events.push('beforeOpen');
+      },
+      open() {
+        events.push('open');
+        if (mode === 'manual with checker') history.push('/foo');
+      },
+      afterOpen() {
+        events.push('afterOpen');
+      },
+      beforeClose() {
+        events.push('beforeClose');
+      },
+      afterClose() {
+        events.push('afterClose');
+      },
     });
 
-    expect(route.isOpening).toBe(false);
+    onTestFinished(() => route.destroy());
     expect(route.isOpened).toBe(false);
-    expect(route.params).toBeNull();
-    expect(beforeOpenFn).toBeCalledTimes(0);
-    expect(afterOpenFn).toBeCalledTimes(0);
-    expect(beforeCloseFn).toBeCalledTimes(0);
-    expect(afterCloseFn).toBeCalledTimes(0);
-    expect(openFn).toBeCalledTimes(0);
-
-    await route.open();
-
     expect(route.isOpening).toBe(false);
-    expect(route.isOpened).toBe(true);
-    expect(route.params).toEqual(null);
-    expect(beforeOpenFn).toBeCalledTimes(1);
-    expect(afterOpenFn).toBeCalledTimes(1);
-    expect(beforeCloseFn).toBeCalledTimes(0);
-    expect(afterCloseFn).toBeCalledTimes(0);
-    expect(openFn).toBeCalledTimes(1);
-
-    expect(lifecycle).toEqual(['beforeOpen', 'open', 'afterOpen']);
-
-    await route.close();
-
-    expect(route.isOpening).toBe(false);
-    expect(route.isOpened).toBe(false);
     expect(route.params).toBeNull();
-    expect(beforeCloseFn).toBeCalledTimes(1);
-    expect(afterCloseFn).toBeCalledTimes(1);
+    expect(events).toEqual([]);
 
-    expect(lifecycle).toEqual([
-      'beforeOpen',
-      'open',
-      'afterOpen',
-      'beforeClose',
-      'afterClose',
-    ]);
-  });
-
-  it('route should complete full lyfecicle of open (with checkOpened + manual open)', async () => {
-    const lifecycleHistory: string[] = [];
-
-    const checkOpenedFn = vi.fn(() => {
-      return history.locationUrl.startsWith('/foo');
-    });
-    const beforeOpenFn = vi.fn(() => {
-      lifecycleHistory.push('beforeOpen');
-    });
-    const afterOpenFn = vi.fn(() => {
-      lifecycleHistory.push('afterOpen');
-    });
-    const beforeCloseFn = vi.fn(() => {
-      lifecycleHistory.push('beforeClose');
-    });
-    const afterCloseFn = vi.fn(() => {
-      lifecycleHistory.push('afterClose');
-    });
-    const openFn = vi.fn(() => {
-      lifecycleHistory.push('open');
+    if (mode === 'automatic') {
       history.push('/foo');
-    });
-
-    const route = createVirtualRoute({
-      checkOpened: checkOpenedFn,
-      beforeOpen: beforeOpenFn,
-      afterOpen: afterOpenFn,
-      open: openFn,
-      afterClose: afterCloseFn,
-      beforeClose: beforeCloseFn,
-    });
-
-    expect(route.isOpened).toBe(false);
-    expect(route.isOpening).toBe(false);
-    expect(route.params).toBeNull();
-    expect(beforeOpenFn).toBeCalledTimes(0);
-    expect(afterOpenFn).toBeCalledTimes(0);
-    expect(beforeCloseFn).toBeCalledTimes(0);
-    expect(afterCloseFn).toBeCalledTimes(0);
-    expect(openFn).toBeCalledTimes(0);
-
-    await route.open();
+      await when(() => history.locationUrl === '/foo');
+    } else {
+      await route.open();
+    }
 
     expect(route.isOpened).toBe(true);
     expect(route.isOpening).toBe(false);
-    expect(route.params).toEqual(null);
-    expect(beforeOpenFn).toBeCalledTimes(1);
-    expect(afterOpenFn).toBeCalledTimes(1);
-    expect(beforeCloseFn).toBeCalledTimes(0);
-    expect(afterCloseFn).toBeCalledTimes(0);
-    expect(openFn).toBeCalledTimes(1);
-
-    expect(lifecycleHistory).toEqual(['beforeOpen', 'open', 'afterOpen']);
-
-    expect(checkOpenedFn).toBeCalledTimes(3);
+    expect(route.params).toBeNull();
+    expect(events).toEqual(['beforeOpen', 'open', 'afterOpen']);
+    if (mode !== 'manual') {
+      expect(checkOpened).toHaveBeenCalledTimes(3);
+      expect(checkOpened).toHaveBeenNthCalledWith(1, route);
+    }
 
     await route.close();
 
     expect(route.isOpened).toBe(false);
-    expect(beforeCloseFn).toBeCalledTimes(1);
-    expect(afterCloseFn).toBeCalledTimes(1);
-
-    expect(lifecycleHistory).toEqual([
-      'beforeOpen',
-      'open',
-      'afterOpen',
-      'beforeClose',
-      'afterClose',
-    ]);
-  });
-
-  it('route should complete full lyfecicle of open (with checkOpened + auto open)', async () => {
-    const lifecycleHistory: string[] = [];
-
-    const checkOpenedFn = vi.fn(() => {
-      return history.locationUrl.startsWith('/foo');
-    });
-    const beforeOpenFn = vi.fn(() => {
-      lifecycleHistory.push('beforeOpen');
-    });
-    const afterOpenFn = vi.fn(() => {
-      lifecycleHistory.push('afterOpen');
-    });
-    const beforeCloseFn = vi.fn(() => {
-      lifecycleHistory.push('beforeClose');
-    });
-    const afterCloseFn = vi.fn(() => {
-      lifecycleHistory.push('afterClose');
-    });
-    const openFn = vi.fn(() => {
-      lifecycleHistory.push('open');
-    });
-
-    const route = createVirtualRoute({
-      checkOpened: checkOpenedFn,
-      beforeOpen: beforeOpenFn,
-      afterOpen: afterOpenFn,
-      open: openFn,
-      afterClose: afterCloseFn,
-      beforeClose: beforeCloseFn,
-    });
-
-    expect(route.isOpened).toBe(false);
     expect(route.isOpening).toBe(false);
     expect(route.params).toBeNull();
-    expect(beforeOpenFn).toBeCalledTimes(0);
-    expect(afterOpenFn).toBeCalledTimes(0);
-    expect(beforeCloseFn).toBeCalledTimes(0);
-    expect(afterCloseFn).toBeCalledTimes(0);
-    expect(openFn).toBeCalledTimes(0);
-
-    history.push('/foo');
-    await when(() => history.locationUrl === '/foo');
-
-    expect(route.isOpened).toBe(true);
-    expect(route.isOpening).toBe(false);
-    expect(route.params).toEqual(null);
-    expect(beforeOpenFn).toBeCalledTimes(1);
-    expect(afterOpenFn).toBeCalledTimes(1);
-    expect(beforeCloseFn).toBeCalledTimes(0);
-    expect(afterCloseFn).toBeCalledTimes(0);
-    expect(openFn).toBeCalledTimes(1);
-
-    expect(lifecycleHistory).toEqual(['beforeOpen', 'open', 'afterOpen']);
-
-    expect(checkOpenedFn).toBeCalledTimes(3);
-    expect(checkOpenedFn).toHaveBeenNthCalledWith(1, route);
-
-    await route.close();
-
-    expect(route.isOpened).toBe(false);
-    expect(beforeCloseFn).toBeCalledTimes(1);
-    expect(afterCloseFn).toBeCalledTimes(1);
-
-    expect(lifecycleHistory).toEqual([
+    expect(events).toEqual([
       'beforeOpen',
       'open',
       'afterOpen',
@@ -1119,6 +974,22 @@ describe('VirtualRoute', () => {
     expect(route.isClosing).toBe(true);
     await when(() => !route.isClosing, { signal });
     expect(route.isOpened).toBe(false);
+  });
+
+  it('stops a late checker before releasing the query subscription', async () => {
+    const queryParams = createQueryParams({ history });
+    const route = createVirtualRoute({ queryParams });
+    onTestFinished(() => queryParams.destroy());
+    const check = observable.box(true);
+    const log: string[] = [];
+    await route.open();
+    route.setOpenChecker(() => check.get());
+    onTestFinished(onBecomeUnobserved(check, () => log.push('checker')));
+    onTestFinished(
+      onBecomeUnobserved(queryParams, 'data', () => log.push('query')),
+    );
+    route.destroy();
+    expect(log).toEqual(['checker', 'query']);
   });
 
   it('disposes the checker when its first evaluation aborts', () => {

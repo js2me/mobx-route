@@ -6,6 +6,7 @@ import {
 import * as annotation from 'yummies/mobx';
 import { applyObservable, type ObservableAnnotationsArray } from 'yummies/mobx';
 import { routeConfig } from '../config/index.js';
+import { resolveQuery, writeHistory } from '../navigation.js';
 import type { RoutesCollection } from '../route-group/index.js';
 import type {
   RouterConfiguration,
@@ -16,11 +17,7 @@ const annotations: ObservableAnnotationsArray<Router<any>> = [
   [annotation.computedStruct, 'location'],
 ];
 
-/**
- * Class for centralized routing management.
- *
- * [**Documentation**](https://js2me.github.io/mobx-route/core/Router.html)
- */
+/** [Router for a collection of routes](https://js2me.github.io/mobx-route/core/Router.html) */
 export class Router<TRoutesCollection extends RoutesCollection> {
   routes: TRoutesCollection;
   history: History;
@@ -39,19 +36,12 @@ export class Router<TRoutesCollection extends RoutesCollection> {
   }
 
   navigate(url: string, options?: RouterNavigateOptions) {
-    const query =
-      (options?.mergeQuery ?? routeConfig.get().mergeQuery)
-        ? { ...this.query.data, ...options?.query }
-        : { ...options?.query };
-
-    const searchString = buildSearchString(query);
-    const navigationUrl = `${url}${searchString}`;
-
-    if (options?.replace) {
-      this.history.replace(navigationUrl, options?.state);
-    } else {
-      this.history.push(navigationUrl, options?.state);
-    }
+    const query = resolveQuery(
+      this.query,
+      options?.query,
+      options?.mergeQuery ?? routeConfig.get().mergeQuery,
+    );
+    writeHistory(this.history, url + buildSearchString(query ?? {}), options);
   }
 }
 

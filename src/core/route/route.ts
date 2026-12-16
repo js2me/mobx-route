@@ -1,4 +1,4 @@
-import { createAtom, makeObservable, reaction, runInAction, toJS } from 'mobx';
+import { createAtom, makeObservable, toJS } from 'mobx';
 import {
   buildSearchString,
   createPath,
@@ -13,9 +13,10 @@ import {
   type TokenData,
 } from 'path-to-regexp';
 import * as annotation from 'yummies/mobx';
-import type { AnyObject, IsPartial, Maybe } from 'yummies/types';
+import type { AnyObject, Maybe } from 'yummies/types';
 import { routeConfig } from '../config/index.js';
-import { RouteLifetime } from '../route-lifetime.js';
+import { resolveQuery, type WithParams, writeHistory } from '../navigation.js';
+import { RouteLifetime, type RouteStatus } from '../route-lifetime.js';
 import type {
   AnyRoute,
   BeforeOpenFeedback,
@@ -26,10 +27,20 @@ import type {
   ParsedPathParams,
   RouteConfiguration,
   RouteNavigateParams,
-  UrlCreateParams,
 } from './route.types.js';
 
 declare const process: { env: { NODE_ENV?: string } };
+
+type Status = RouteStatus | 'open-confirmed';
+type MatchSnapshot = ReturnType<typeof snapshotMatch>;
+type NavigationOptions<Q extends AnyObject> = [
+  navigateParams?: RouteNavigateParams<Q>,
+];
+type PositionalOptions<Q> = [replace?: boolean, query?: Partial<Q>];
+type UrlOptions<Q> = [
+  query?: Maybe<Partial<Q>>,
+  mergeQueryOrParams?: boolean | CreatedUrlOutputParams,
+];
 
 const annotations = {
   isConfigPathMatched: annotation.computed,
@@ -64,35 +75,29 @@ function snapshotMatch(trx: NavigationTrx) {
   };
 }
 
-/**
- * Class for creating path based route.
- *
- * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html)
- */
+/** [Path-based route](https://js2me.github.io/mobx-route/core/Route.html) */
 export class Route<
   TPath extends string,
-  TInputParams extends InputPathParams<TPath> = InputPathParams<TPath>,
-  TOutputParams extends AnyObject = ParsedPathParams<TPath>,
-  TQueryParams extends Record<string, any> = AnyObject,
+  TInput extends InputPathParams<TPath> = InputPathParams<TPath>,
+  TOutput extends AnyObject = ParsedPathParams<TPath>,
+  TQuery extends Record<string, any> = AnyObject,
 > {
-  #pendingMatch?: ReturnType<typeof snapshotMatch>;
+  // A subclass can decline a manual open while a history guard is still pending.
+  #pendingMatch?: MatchSnapshot;
+  #manualOpen = false;
   #disposal?: ReturnType<typeof createAtom>;
-  private readonly lifetime = new RouteLifetime(() => {
-    this.#pendingMatch = undefined;
-    if (this.status === 'unknown' && !this.#disposal) return;
-    runInAction(() => {
-      this.status = 'unknown';
-      this.#disposal?.reportChanged();
-    });
+  private readonly lifetime = new RouteLifetime((status: Status) => {
+    if (status === 'unknown') {
+      this.#pendingMatch = undefined;
+      if (this.status === 'unknown' && !this.#disposal) return;
+    }
+    this.status = status;
+    if (status === 'unknown') this.#disposal?.reportChanged();
   });
 
   protected history: History;
 
-  /**
-   * Parent route.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#parent)
-   */
+  /** [Parent route](https://js2me.github.io/mobx-route/core/Route.html#parent) */
   parent: AnyRoute | null;
 
   query: IQueryParams;
@@ -100,98 +105,51 @@ export class Route<
   private _tokenData: TokenData | undefined;
   private _matcher?: ReturnType<typeof match>;
   private _compiler?: ReturnType<typeof compile>;
-  private ignoreOpenByPathMatch = false;
   private isUpdate = false;
-  protected status:
-    | 'opening'
-    | 'closed'
-    | 'open-rejected'
-    | 'open-confirmed'
-    | 'unknown';
+  protected status: Status = 'unknown';
 
   meta?: AnyObject;
 
-  /**
-   * Route path pattern declaration.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#pathdeclaration)
-   */
-  pathDeclaration: TPath;
-
-  /**
-   * Indicates if this route is an index route. Index routes activate when parent route path matches exactly.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#isindex)
-   */
+  /** [Index route for an exact parent path match](https://js2me.github.io/mobx-route/core/Route.html#isindex) */
   isIndex: boolean;
 
-  /**
-   * Indicates if this route is an hash route.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#ishash)
-   */
+  /** [Uses the URL hash for routing](https://js2me.github.io/mobx-route/core/Route.html#ishash) */
   isHash: boolean;
 
-  /**
-   * Array of child routes.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#children)
-   */
+  /** [Child routes](https://js2me.github.io/mobx-route/core/Route.html#children) */
   children: AnyRoute[] = [];
 
   constructor(
-    pathDeclaration: TPath,
-    protected config: RouteConfiguration<
-      TPath,
-      TInputParams,
-      TOutputParams,
-      TQueryParams
-    > = {},
+    /** [Route path pattern](https://js2me.github.io/mobx-route/core/Route.html#pathdeclaration) */
+    public pathDeclaration: TPath,
+    protected config: RouteConfiguration<TPath, TInput, TOutput, TQuery> = {},
   ) {
     this.history = config.history ?? routeConfig.get().history;
     this.query = config.queryParams ?? routeConfig.get().queryParams;
-    this.pathDeclaration = pathDeclaration;
     this.isIndex = !!this.config.index;
     this.isHash = !!this.config.hash;
     this.meta = this.config.meta;
-    this.status = 'unknown';
     this.parent = config.parent ?? null;
 
     makeObservable(this, annotations);
 
-    this.lifetime.initialize(
-      config.abortSignal,
-      () => this.destroy(),
-      () => {
-        if (this.lifetime.isInactive) return;
-
-        this.lifetime.trackReaction(
-          'activation',
-          reaction(
-            () =>
-              this.isConfigPathMatched &&
-              (config.beforeOpen ? this.history.location.key : true),
-            this.checkPathMatch,
-            { fireImmediately: true },
-          ),
+    this.lifetime.initialize(config.abortSignal, this, () => {
+      this.lifetime.activate(
+        () =>
+          this.isConfigPathMatched &&
+          (config.beforeOpen ? this.history.location.key : true),
+        this.checkPathMatch,
+      );
+      if (config.afterUpdate) {
+        this.lifetime.watchUpdates(
+          () =>
+            this.status === 'open-confirmed'
+              ? [this.parsedPathData, this.query.data]
+              : undefined,
+          () => this.#notifyOpened('afterUpdate'),
         );
-        if (this.lifetime.isInactive || !config.afterUpdate) return;
-
-        this.lifetime.trackReaction(
-          'updates',
-          reaction(
-            () => {
-              if (this.status !== 'open-confirmed') return undefined;
-              return [this.parsedPathData, this.query.data] as const;
-            },
-            (value, prevValue) => {
-              if (value && prevValue) this.#notifyOpened('afterUpdate');
-            },
-            { equals: annotation.comparer.structural },
-          ),
-        );
-      },
-    );
+      }
+    });
   }
 
   protected get baseUrl() {
@@ -199,35 +157,27 @@ export class Route<
     return baseUrl?.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
   }
 
-  /**
-   * Checks whether current route matches provided path.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#matchpath)
-   */
+  #pathname(path?: Maybe<string>) {
+    const value =
+      path ??
+      (this.isHash
+        ? this.history.location.hash.slice(1)
+        : this.history.location.pathname);
+    const base = this.baseUrl;
+    if (!base) return value;
+    return value.startsWith(base) ? value.slice(base.length) : null;
+  }
+
+  get #isRoot() {
+    return this.pathDeclaration === '' || this.pathDeclaration === '/';
+  }
+
+  /** [Match an explicit path or the current location](https://js2me.github.io/mobx-route/core/Route.html#matchpath) */
   matchPath(path?: Maybe<string>): ParsedPathData<TPath> | null {
-    let pathnameToCheck: string;
-
-    if (path != null) {
-      pathnameToCheck = path;
-    } else if (this.isHash) {
-      pathnameToCheck = this.history.location.hash.slice(1);
-    } else {
-      pathnameToCheck = this.history.location.pathname;
-    }
-
-    if (this.baseUrl) {
-      if (!pathnameToCheck.startsWith(this.baseUrl)) {
-        return null;
-      }
-
-      pathnameToCheck = pathnameToCheck.replace(this.baseUrl, '');
-    }
-
-    if (
-      (this.pathDeclaration === '' || this.pathDeclaration === '/') &&
-      (pathnameToCheck === '/' || pathnameToCheck === '')
-    ) {
-      return { params: {} as any, path: pathnameToCheck };
+    const pathname = this.#pathname(path);
+    if (pathname === null) return null;
+    if (this.#isRoot && (pathname === '/' || pathname === '')) {
+      return { params: {} as ParsedPathParams<TPath>, path: pathname };
     }
 
     if (!this._matcher) {
@@ -237,7 +187,7 @@ export class Route<
       // Only defer compilation for ordinary paths that need no compiler validation.
       if (
         first?.type === 'text' &&
-        first.value.length > pathnameToCheck.length &&
+        first.value.length > pathname.length &&
         !matchOptions &&
         data.tokens.every((token, i) =>
           i % 2
@@ -252,13 +202,7 @@ export class Route<
         ...matchOptions,
       });
     }
-    const parsed = this._matcher(pathnameToCheck);
-
-    if (parsed === false) {
-      return null;
-    }
-
-    return parsed as ParsedPathData<TPath>;
+    return (this._matcher(pathname) || null) as ParsedPathData<TPath> | null;
   }
 
   protected get parsedPathData(): ParsedPathData<TPath> | null {
@@ -266,67 +210,36 @@ export class Route<
   }
 
   /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#isopening)
-   *
-   * Also true in the short gap after history already matches this route but
-   * `confirmOpening` has not started yet (e.g. browser Back) — otherwise every
-   * route looks closed for one tick and RouteViewGroup unmounts the page.
+   * [Opening state](https://js2me.github.io/mobx-route/core/Route.html#isopening)
+   * includes the gap before confirmation on Back, keeping RouteViewGroup mounted.
    */
   get isOpening() {
     if (this.lifetime.isInactive) return false;
     if (this.status === 'opening') return this.#observeOpenState(true);
-    if (!this.isConfigPathMatched || this.params === null) return false;
-
     return this.#observeOpenState(
-      this.status === 'closed' || this.status === 'unknown',
+      this.#validMatch &&
+        (this.status === 'closed' || this.status === 'unknown'),
     );
   }
 
-  /**
-   * Matched path segment for current URL.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#path)
-   */
+  /** [Matched segment of the current URL](https://js2me.github.io/mobx-route/core/Route.html#path) */
   get path(): string | null {
     return this.parsedPathData?.path ?? null;
   }
 
-  /**
-   * Matched path segment for current URL with base URL.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#absolutepath)
-   */
+  /** [Matched segment including the base URL](https://js2me.github.io/mobx-route/core/Route.html#absolutepath) */
   get absolutePath(): string | null {
     const path = this.path;
-
-    if (path === null) {
-      return null;
-    }
-
-    return `${this.baseUrl || ''}${path}`;
+    return path === null ? null : (this.baseUrl || '') + path;
   }
 
-  /**
-   * Current parsed path parameters.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#params)
-   */
-  get params(): TOutputParams | null {
-    if (!this.parsedPathData?.params) {
-      return null;
-    }
-
-    if (this.config.params) {
-      const result = this.config.params(
-        this.parsedPathData.params,
-        this.config.meta,
-      );
-      return result || null;
-    }
-
-    return (
-      (this.parsedPathData?.params as unknown as Maybe<TOutputParams>) ?? null
-    );
+  /** [Current parsed path parameters](https://js2me.github.io/mobx-route/core/Route.html#params) */
+  get params(): TOutput | null {
+    const params = this.parsedPathData?.params;
+    if (!params) return null;
+    return this.config.params
+      ? this.config.params(params, this.config.meta) || null
+      : (params as unknown as TOutput);
   }
 
   protected get isConfigPathMatched() {
@@ -334,53 +247,36 @@ export class Route<
   }
 
   /**
-   * Whether the current URL path includes this route's path pattern.
-   * Uses prefix matching (`end: false`), so `/users` matches `/users/123`.
-   * Useful for navigation menu highlighting.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#ispathmatched)
+   * [Prefix match](https://js2me.github.io/mobx-route/core/Route.html#ispathmatched)
+   * for navigation highlighting. `/users` matches `/users/123` even with `exact`.
    */
   get isPathMatched(): boolean {
-    let pathname = this.isHash
-      ? this.history.location.hash.slice(1)
-      : this.history.location.pathname;
+    const pathname = this.#pathname();
+    if (pathname === null) return false;
+    if (this.#isRoot) return pathname === '' || pathname.startsWith('/');
 
-    if (this.baseUrl) {
-      if (!pathname.startsWith(this.baseUrl)) return false;
-      pathname = pathname.replace(this.baseUrl, '');
-    }
-
-    // Root route always matches any path (prefix of everything)
-    if (this.pathDeclaration === '' || this.pathDeclaration === '/') {
-      return pathname === '/' || pathname === '' || pathname.startsWith('/');
-    }
-
-    const matcher = match(this.tokenData, {
-      end: false,
-      ...this.config.matchOptions,
-    });
-    return matcher(pathname) !== false;
+    return (
+      match(this.tokenData, { end: false, ...this.config.matchOptions })(
+        pathname,
+      ) !== false
+    );
   }
 
-  /**
-   * Defines the "open" state for this route.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#isopened)
-   */
+  /** [Whether this route is open](https://js2me.github.io/mobx-route/core/Route.html#isopened) */
   get isOpened() {
     if (
       this.lifetime.isInactive ||
-      !this.isConfigPathMatched ||
-      this.params === null ||
+      !this.#validMatch ||
       this.status !== 'open-confirmed'
-    ) {
+    )
       return false;
-    }
+    return this.#observeOpenState(
+      !this.config.checkOpened || this.config.checkOpened(this.parsedPathData!),
+    );
+  }
 
-    // this.parsedPathData is defined because this.params !== null
-    const opened =
-      !this.config.checkOpened || this.config.checkOpened(this.parsedPathData!);
-    return this.#observeOpenState(opened);
+  get #validMatch() {
+    return this.isConfigPathMatched && this.params !== null;
   }
 
   #observeOpenState(open: boolean) {
@@ -391,137 +287,93 @@ export class Route<
     return true;
   }
 
-  /**
-   * Allows to create child route based on this route with merging this route path and extending path.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#extend)
-   */
+  /** [Create a child by appending to this route’s path](https://js2me.github.io/mobx-route/core/Route.html#extend) */
   extend<
-    TExtendedPath extends string,
-    TExtendedInputParams extends
-      InputPathParams<`${TPath}${TExtendedPath}`> = InputPathParams<`${TPath}${TExtendedPath}`>,
-    TExtendedOutputParams extends AnyObject = TInputParams &
-      ParsedPathParams<`${TPath}${TExtendedPath}`>,
-    TExtendedQueryParams extends Record<string, any> = TQueryParams,
+    TChild extends string,
+    TChildInput extends
+      InputPathParams<`${TPath}${TChild}`> = InputPathParams<`${TPath}${TChild}`>,
+    TChildOutput extends AnyObject = TInput &
+      ParsedPathParams<`${TPath}${TChild}`>,
+    TChildQuery extends Record<string, any> = TQuery,
   >(
-    pathDeclaration: TExtendedPath,
+    pathDeclaration: TChild,
     config?: Omit<
       RouteConfiguration<
-        `${TPath}${TExtendedPath}`,
-        TInputParams & TExtendedInputParams,
-        TExtendedOutputParams,
-        TExtendedQueryParams
+        `${TPath}${TChild}`,
+        TInput & TChildInput,
+        TChildOutput,
+        TChildQuery
       >,
       'parent'
     >,
   ) {
-    type ExtendedRoutePath = `${TPath}${TExtendedPath}`;
-    const { index, params, exact, ...configFromCurrentRoute } = this.config;
-
-    const extendedChild = new Route<
-      ExtendedRoutePath,
-      TInputParams & TExtendedInputParams,
-      TExtendedOutputParams,
-      TExtendedQueryParams
+    const { index, params, exact, ...inherited } = this.config;
+    const child = new Route<
+      `${TPath}${TChild}`,
+      TInput & TChildInput,
+      TChildOutput,
+      TChildQuery
     >(`${this.pathDeclaration}${pathDeclaration}`, {
-      ...configFromCurrentRoute,
+      ...inherited,
       ...config,
       parent: this,
     } as any);
 
-    this.addChildren(extendedChild as any);
-
-    return extendedChild;
+    this.addChildren(child);
+    return child;
   }
 
-  /**
-   * Manually add child routes.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#addchildren)
-   */
+  /** [Add child routes](https://js2me.github.io/mobx-route/core/Route.html#addchildren) */
   addChildren(...routes: AnyRoute[]) {
     this.children.push(...routes);
   }
 
-  /**
-   * Remove specified routes from children.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#removechildren)
-   */
+  /** [Remove child routes](https://js2me.github.io/mobx-route/core/Route.html#removechildren) */
   removeChildren(...routes: AnyRoute[]) {
     this.children = this.children.filter((child) => !routes.includes(child));
   }
 
-  /**
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#hasopenedchildren)
-   */
+  /** [Documentation](https://js2me.github.io/mobx-route/core/Route.html#hasopenedchildren) */
   get hasOpenedChildren(): boolean {
     return this.children.some(
       (child) => child.isOpened || child.hasOpenedChildren,
     );
   }
 
-  protected processParams(
-    params?: TInputParams | null | undefined,
-  ): ParamData | undefined {
+  protected processParams(params?: Maybe<TInput>): ParamData | undefined {
     if (params == null) return undefined;
 
     const result: ParamData = {};
     for (const [key, value] of Object.entries(params)) {
-      if (value != null) {
-        result[key] = Array.isArray(value) ? value.map(String) : String(value);
-      }
+      if (value == null) continue;
+      result[key] = Array.isArray(value) ? value.map(String) : String(value);
     }
     return result;
   }
 
-  /**
-   * Generates full route URL.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#createurl)
-   */
+  /** [Build the full route URL](https://js2me.github.io/mobx-route/core/Route.html#createurl) */
   createUrl(
-    ...args: IsPartial<TInputParams> extends true
-      ? [
-          params?: Maybe<TInputParams>,
-          query?: Maybe<Partial<TQueryParams>>,
-          mergeQueryOrParams?: boolean | CreatedUrlOutputParams,
-        ]
-      : [
-          params: TInputParams,
-          query?: Maybe<Partial<TQueryParams>>,
-          mergeQueryOrParams?: boolean | CreatedUrlOutputParams,
-        ]
+    ...[params, rawQuery, options]: WithParams<TInput, UrlOptions<TQuery>>
   ) {
-    const params = args[0];
-    const rawQuery = args[1];
-    const mergeQueryOrOutputParams = args[2] ?? this.isAbleToMergeQuery;
-    const outputParams: Maybe<CreatedUrlOutputParams> =
-      typeof mergeQueryOrOutputParams === 'boolean'
-        ? { mergeQuery: mergeQueryOrOutputParams }
-        : mergeQueryOrOutputParams;
-
-    const query = outputParams?.mergeQuery
-      ? ({ ...this.query.data, ...rawQuery } as Partial<TQueryParams>)
-      : ((rawQuery ?? {}) as Partial<TQueryParams>);
-
+    const output = options ?? this.isAbleToMergeQuery;
+    const mergeQuery =
+      typeof output === 'boolean' ? output : output?.mergeQuery;
+    const query =
+      resolveQuery(this.query, rawQuery ?? undefined, mergeQuery) ?? {};
     this._compiler ??= compile(this.tokenData);
-
-    const defaultUrlCreateParams: UrlCreateParams<TInputParams, TQueryParams> =
-      {
-        baseUrl: this.baseUrl,
-        params: params as TInputParams,
-        query,
-      };
-    const urlCreateParams: UrlCreateParams<TInputParams, TQueryParams> =
-      this.config.createUrl?.(defaultUrlCreateParams, this.query.data) ??
-      routeConfig.get().createUrl?.(defaultUrlCreateParams, this.query.data) ??
-      defaultUrlCreateParams;
+    const defaults = {
+      baseUrl: this.baseUrl,
+      params: params as TInput,
+      query,
+    };
+    const input =
+      this.config.createUrl?.(defaults, this.query.data) ??
+      routeConfig.get().createUrl?.(defaults, this.query.data) ??
+      defaults;
 
     let path: string;
-
     try {
-      path = this._compiler(this.processParams(urlCreateParams.params));
+      path = this._compiler(this.processParams(input.params));
     } catch (e) {
       if (process.env.NODE_ENV !== 'production') {
         console.error(
@@ -536,184 +388,109 @@ export class Route<
       path = this.config.fallbackPath ?? routeConfig.get().fallbackPath ?? '/';
     }
 
-    const url = `${urlCreateParams.baseUrl || ''}${this.isHash ? '#' : ''}${path}`;
-
-    if (outputParams?.omitQuery) {
-      return url;
-    }
-
-    return `${url}${buildSearchString(urlCreateParams.query)}`;
+    const url = `${input.baseUrl || ''}${this.isHash ? '#' : ''}${path}`;
+    return typeof output === 'object' && output?.omitQuery
+      ? url
+      : url + buildSearchString(input.query);
   }
 
-  /**
-   * Navigates to this route.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#open)
-   */
-  open(
-    ...args: IsPartial<TInputParams> extends true
-      ? [
-          params?: TInputParams | null | undefined,
-          navigateParams?: RouteNavigateParams<TQueryParams>,
-        ]
-      : [
-          params: TInputParams,
-          navigateParams?: RouteNavigateParams<TQueryParams>,
-        ]
-  ): Promise<void>;
-  open(
-    ...args: IsPartial<TInputParams> extends true
-      ? [
-          params?: TInputParams | null | undefined,
-          replace?: RouteNavigateParams<TQueryParams>['replace'],
-          query?: RouteNavigateParams<TQueryParams>['query'],
-        ]
-      : [
-          params: TInputParams,
-          replace?: RouteNavigateParams<TQueryParams>['replace'],
-          query?: RouteNavigateParams<TQueryParams>['query'],
-        ]
-  ): Promise<void>;
-  open(
-    url: string,
-    navigateParams?: RouteNavigateParams<TQueryParams>,
-  ): Promise<void>;
-  open(
-    url: string,
-    replace?: RouteNavigateParams<TQueryParams>['replace'],
-    query?: RouteNavigateParams<TQueryParams>['query'],
-  ): Promise<void>;
-
+  /** [Navigate to this route](https://js2me.github.io/mobx-route/core/Route.html#open) */
+  open(...args: WithParams<TInput, NavigationOptions<TQuery>>): Promise<void>;
+  open(...args: WithParams<TInput, PositionalOptions<TQuery>>): Promise<void>;
+  open(url: string, ...options: NavigationOptions<TQuery>): Promise<void>;
+  open(url: string, ...options: PositionalOptions<TQuery>): Promise<void>;
   async open(...args: any[]) {
     if (this.lifetime.isInactive) return;
 
-    const {
+    const [target, option, legacyQuery] = args;
+    const navigation: RouteNavigateParams<TQuery> =
+      typeof option === 'boolean' || args.length > 2
+        ? { replace: option, query: legacyQuery }
+        : (option ?? {});
+    const { replace, state, query: rawQuery, mergeQuery } = navigation;
+    const query = resolveQuery(
+      this.query,
+      rawQuery,
+      mergeQuery ?? this.isAbleToMergeQuery,
+    );
+    const byUrl = typeof target === 'string';
+    const trx: NavigationTrx<TInput, TQuery> = {
+      url: byUrl ? target : this.createUrl(target, query, false),
+      params: byUrl ? undefined : target,
       replace,
-      state: rawState,
-      query: rawQuery,
-      mergeQuery: rawMergeQuery,
-    } = typeof args[1] === 'boolean' || args.length > 2
-      ? ({
-          replace: args[1],
-          query: args[2],
-        } as RouteNavigateParams<TQueryParams>)
-      : ((args[1] ?? {}) as RouteNavigateParams<TQueryParams>);
-
-    const mergeQuery = rawMergeQuery ?? this.isAbleToMergeQuery;
-    const query = (
-      mergeQuery ? { ...this.query.data, ...rawQuery } : rawQuery
-    ) as Partial<TQueryParams> | undefined;
-
-    const params = typeof args[0] === 'string' ? undefined : args[0];
-    const url =
-      typeof args[0] === 'string'
-        ? args[0]
-        : this.createUrl(args[0], query, false);
-
-    const trx: NavigationTrx<TInputParams, TQueryParams> = {
-      url,
-      params: params as TInputParams,
-      replace,
-      state: rawState ?? null,
+      state: state ?? null,
       query,
     };
     if (this.lifetime.isInactive) return;
 
     this.isUpdate = this.status === 'open-confirmed';
-    this.ignoreOpenByPathMatch = true;
-    const isConfirmed = await this.confirmOpening(trx);
-
-    if (isConfirmed !== true) {
-      this.ignoreOpenByPathMatch = false;
+    this.#manualOpen = true;
+    if ((await this.confirmOpening(trx)) !== true) {
+      this.#manualOpen = false;
       this.isUpdate = false;
     }
   }
 
   /**
-   * Updates the current route if it is already open.
-   * Unlike `open`, this is a no-op if the route is not open,
-   * defaults to `replace: true` instead of push,
-   * and defaults to `mergeQuery: true` when no query params are provided.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#update)
+   * [Update an open route](https://js2me.github.io/mobx-route/core/Route.html#update).
+   * Replaces the current entry by default and preserves the query when omitted.
    */
   update(
-    params?: TInputParams | null | undefined,
-    navigateParams?: RouteNavigateParams<TQueryParams>,
+    params?: Maybe<TInput>,
+    ...options: NavigationOptions<TQuery>
   ): Promise<void>;
   update(
-    params?: TInputParams | null | undefined,
-    replace?: RouteNavigateParams<TQueryParams>['replace'],
-    query?: RouteNavigateParams<TQueryParams>['query'],
+    params?: Maybe<TInput>,
+    ...options: PositionalOptions<TQuery>
   ): Promise<void>;
-  update(
-    url: string,
-    navigateParams?: RouteNavigateParams<TQueryParams>,
-  ): Promise<void>;
-  update(
-    url: string,
-    replace?: RouteNavigateParams<TQueryParams>['replace'],
-    query?: RouteNavigateParams<TQueryParams>['query'],
-  ): Promise<void>;
+  update(url: string, ...options: NavigationOptions<TQuery>): Promise<void>;
+  update(url: string, ...options: PositionalOptions<TQuery>): Promise<void>;
+  async update(...[params, ...options]: any[]) {
+    if (this.lifetime.isInactive || this.status !== 'open-confirmed') return;
 
-  async update(...args: any[]) {
-    if (this.lifetime.isInactive || this.status !== 'open-confirmed') {
-      return;
-    }
-
-    // Reuse current path params when omitted
-    if (args[0] == null) {
-      args[0] = this.parsedPathData?.params;
-    }
-
-    const secondArg = args[1];
-    const isObjectParams = typeof secondArg === 'object' && secondArg !== null;
-
-    if (isObjectParams) {
-      args[1] = {
+    const target = params ?? this.parsedPathData?.params;
+    const [option, query] = options;
+    if (option && typeof option === 'object') {
+      return this.open(target, {
         replace: true,
-        ...('query' in secondArg ? {} : { mergeQuery: true }),
-        ...secondArg,
-      };
-    } else if (typeof secondArg === 'boolean') {
-      if (args[2] === undefined) {
-        args[1] = { replace: secondArg, mergeQuery: true };
-        args.length = 2;
-      }
-    } else if (args.length === 1) {
-      args[1] = { replace: true, mergeQuery: true };
+        ...('query' in option ? {} : { mergeQuery: true }),
+        ...option,
+      });
     }
-
-    return (this.open as (...args: any[]) => Promise<void>)(...args);
+    if (
+      !options.length ||
+      (typeof option === 'boolean' && query === undefined)
+    ) {
+      return this.open(target, { replace: option ?? true, mergeQuery: true });
+    }
+    return this.open(target, ...options);
   }
 
   protected get tokenData() {
-    if (!this._tokenData) {
-      this._tokenData = parse(this.pathDeclaration, this.config.parseOptions);
-    }
+    this._tokenData ??= parse(this.pathDeclaration, this.config.parseOptions);
     return this._tokenData;
   }
 
   // An undefined result keeps the entry that triggered the match.
   #resolveBeforeOpen(
-    trx: NavigationTrx<TInputParams, TQueryParams>,
+    trx: NavigationTrx<TInput, TQuery>,
     feedback: BeforeOpenFeedback,
-    match?: ReturnType<typeof snapshotMatch>,
+    match?: MatchSnapshot,
   ): string | undefined {
-    if (typeof feedback === 'object' && feedback !== trx) {
-      Object.assign(trx, feedback);
-      return trx.url;
+    const returned = feedback === trx;
+    if (typeof feedback === 'object' && !returned) {
+      return Object.assign(trx, feedback).url;
     }
 
     if (match) {
-      if (feedback === trx && trx.url !== match.url) return trx.url;
+      if (returned && trx.url !== match.url) return trx.url;
       if (
         annotation.comparer.structural(match.params, trx.params) &&
         match.search === buildSearchString(trx.query ?? {})
       ) {
         // A state-only update must keep the whole URL, including child paths.
         if (
-          feedback === trx &&
+          returned &&
           (trx.replace !== match.replace ||
             !annotation.comparer.structural(trx.state, match.state))
         )
@@ -722,26 +499,19 @@ export class Route<
       }
     }
 
-    const url = this.createUrl(trx.params as TInputParams, trx.query, false);
-    if (!match || feedback === trx || url !== trx.url) return url;
+    const url = this.createUrl(trx.params as TInput, trx.query, false);
+    if (!match || returned || url !== trx.url) return url;
   }
 
-  protected async confirmOpening(
-    trx: NavigationTrx<TInputParams, TQueryParams>,
-  ) {
-    if (!this.isUpdate && this.status !== 'opening') {
-      this.#setStatus('opening');
-    }
-    if (this.lifetime.isInactive) return;
+  protected async confirmOpening(trx: NavigationTrx<TInput, TQuery>) {
+    if (this.lifetime.isInactive || (!this.isUpdate && !this.#startOpening()))
+      return;
 
-    let skipHistoryUpdate = !!trx.preferSkipHistoryUpdate;
-
-    if (skipHistoryUpdate) {
-      this.ignoreOpenByPathMatch = false;
-    }
-
+    const matched = trx.preferSkipHistoryUpdate;
+    if (matched) this.#manualOpen = false;
+    let url = matched ? undefined : trx.url;
     if (this.config.beforeOpen) {
-      const match = skipHistoryUpdate ? snapshotMatch(trx) : undefined;
+      const match = matched ? snapshotMatch(trx) : undefined;
       this.#pendingMatch = match;
       // Keep edits to observable state local to the guard until it commits.
       if (match) trx.state = toJS(trx.state);
@@ -750,61 +520,49 @@ export class Route<
       this.#pendingMatch = undefined;
 
       if (feedback === false) {
-        this.#setStatus('open-rejected');
+        this.lifetime.transition('open-rejected');
         return;
       }
 
-      const url = this.#resolveBeforeOpen(trx, feedback, match);
-      skipHistoryUpdate = url === undefined;
+      url = this.#resolveBeforeOpen(trx, feedback, match);
       if (url !== undefined) trx.url = url;
+      if (this.lifetime.isInactive) return;
     }
 
-    if (this.lifetime.isInactive) return;
-
-    if (!skipHistoryUpdate) {
-      if (trx.replace) {
-        this.history.replace(trx.url, trx.state);
-      } else {
-        this.history.push(trx.url, trx.state);
-      }
+    if (url !== undefined) {
+      writeHistory(this.history, url, trx);
+      if (this.lifetime.isInactive) return;
     }
+    return this.isConfigPathMatched ? this.#finishOpening() : true;
+  }
 
-    if (this.lifetime.isInactive) return;
-    if (this.isConfigPathMatched) {
-      const wasAlreadyConfirmed = this.status === 'open-confirmed';
-      if (!this.#setStatus('open-confirmed')) return;
+  #startOpening() {
+    return this.status === 'opening' || this.lifetime.transition('opening');
+  }
 
-      if (this.isUpdate) {
-        this.isUpdate = false; // The update reaction calls afterUpdate.
-      } else if (!wasAlreadyConfirmed) {
-        this.#notifyOpened('afterOpen');
-      }
-    }
+  #finishOpening(onUpdate?: 'afterUpdate') {
+    const alreadyOpen = this.status === 'open-confirmed';
+    if (!this.lifetime.transition('open-confirmed')) return;
 
-    return true;
+    // Only a manual match during 'opening' needs an explicit update hook.
+    // Ordinary changes to an open route are reported by the update reaction.
+    const hook = this.isUpdate ? onUpdate : 'afterOpen';
+    this.isUpdate = false;
+    if (!alreadyOpen && hook) this.#notifyOpened(hook);
+    return true as const;
   }
 
   protected confirmClosing() {
-    return this.#setStatus('closed');
-  }
-
-  #setStatus(status: Route<TPath>['status']) {
-    if (this.lifetime.isInactive) return false;
-    runInAction(() => {
-      this.status = status;
-    });
-    // Observable writes can synchronously call code that destroys the route.
-    return !this.lifetime.isInactive;
+    return this.lifetime.transition('closed');
   }
 
   #notifyOpened(hook: 'afterOpen' | 'afterUpdate') {
     if (this.lifetime.isInactive) return;
     const callback = this.config[hook];
     if (!callback) return;
-    const pathData = this.parsedPathData;
-    if (pathData && !this.lifetime.isInactive) {
-      callback.call(this.config, pathData, this);
-    }
+    const data = this.parsedPathData;
+    if (data && !this.lifetime.isInactive)
+      callback.call(this.config, data, this);
   }
 
   private checkPathMatch = async (
@@ -812,79 +570,50 @@ export class Route<
     previous?: boolean | string,
   ) => {
     if (this.lifetime.isInactive) return;
-    const isPathMatched = entry !== false;
-    // A new entry for the same route supersedes its pending guard.
-    // Once open, ordinary updates still go through afterUpdate.
+    // Recheck the same route only for a pending or rejected guard.
     if (
-      isPathMatched &&
+      entry !== false &&
       previous !== undefined &&
       previous !== false &&
       !this.#pendingMatch &&
       this.status !== 'open-rejected'
     )
       return;
+
     this.#pendingMatch = undefined;
-
-    // A route that starts closed has nothing to close.
-    if (!isPathMatched && previous === undefined) return;
-
-    if (isPathMatched) {
-      // after manual open call
-      if (this.ignoreOpenByPathMatch) {
-        this.ignoreOpenByPathMatch = false;
-        if (
-          this.status === 'opening' &&
-          this.parsedPathData &&
-          this.#setStatus('open-confirmed')
-        ) {
-          const hook = this.isUpdate ? 'afterUpdate' : 'afterOpen';
-          this.isUpdate = false;
-          this.#notifyOpened(hook);
-        }
-        // update() delegates to confirmOpening
-        return;
-      }
-
-      // already confirmed
-      if (this.status === 'open-confirmed') {
-        return;
-      }
-
-      // Set opening sync to avoid isOpened/isOpening flicker.
-      if (this.status !== 'opening' && !this.#setStatus('opening')) return;
-
-      const pathData = this.parsedPathData;
-      if (!pathData) return;
-      const query = this.query.data;
-      const trx: NavigationTrx<TInputParams, TQueryParams> = {
-        url: `${pathData.path}${buildSearchString(query)}`,
-        params: pathData.params as TInputParams,
-        state: this.history.location.state,
-        query: query as Partial<TQueryParams>,
-        preferSkipHistoryUpdate: true,
-      };
-
-      await this.confirmOpening(trx);
-    } else {
-      this.ignoreOpenByPathMatch = false;
-
-      const isConfirmed = this.confirmClosing();
-
-      if (isConfirmed && !this.lifetime.isInactive) {
+    if (entry === false) {
+      if (previous === undefined) return;
+      this.#manualOpen = false;
+      if (this.confirmClosing() && !this.lifetime.isInactive)
         this.config.afterClose?.();
-      }
+      return;
     }
+
+    if (this.#manualOpen) {
+      this.#manualOpen = false;
+      if (this.status === 'opening' && this.parsedPathData)
+        this.#finishOpening('afterUpdate');
+      return;
+    }
+
+    if (this.status === 'open-confirmed' || !this.#startOpening()) return;
+    const pathData = this.parsedPathData;
+    if (!pathData) return;
+    const query = this.query.data;
+    await this.confirmOpening({
+      url: pathData.path + buildSearchString(query),
+      params: pathData.params as TInput,
+      state: this.history.location.state,
+      query: query as Partial<TQuery>,
+      preferSkipHistoryUpdate: true,
+    });
   };
 
   private get isAbleToMergeQuery() {
     return this.config.mergeQuery ?? routeConfig.get().mergeQuery;
   }
 
-  /**
-   * Destroys route subscriptions and reactions.
-   *
-   * [**Documentation**](https://js2me.github.io/mobx-route/core/Route.html#destroy)
-   */
+  /** [Dispose route subscriptions and reactions](https://js2me.github.io/mobx-route/core/Route.html#destroy) */
   destroy() {
     this.lifetime.dispose();
   }
@@ -892,10 +621,10 @@ export class Route<
 
 export const createRoute = <
   TPath extends string,
-  TInputParams extends InputPathParams<TPath> = InputPathParams<TPath>,
-  TOutputParams extends AnyObject = ParsedPathParams<TPath>,
-  TQueryParams extends Record<string, any> = AnyObject,
+  TInput extends InputPathParams<TPath> = InputPathParams<TPath>,
+  TOutput extends AnyObject = ParsedPathParams<TPath>,
+  TQuery extends Record<string, any> = AnyObject,
 >(
   path: TPath,
-  config?: RouteConfiguration<TPath, TInputParams, TOutputParams, TQueryParams>,
-) => new Route<TPath, TInputParams, TOutputParams, TQueryParams>(path, config);
+  config?: RouteConfiguration<TPath, TInput, TOutput, TQuery>,
+) => new Route<TPath, TInput, TOutput, TQuery>(path, config);
