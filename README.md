@@ -17,6 +17,8 @@
 🚀 Simple and lightweight **typed** MobX router 🚀
 _Uses [`path-to-regexp`](https://www.npmjs.com/package/path-to-regexp) power for path matching_
 
+[Make a one-time donation on Boosty](https://boosty.to/js2me/donate)
+
 ### [📖 Read the docs →](https://js2me.github.io/mobx-route/)
 
 ---
